@@ -18,20 +18,22 @@ import kotlinx.coroutines.launch
 class MicrosoundsViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as VibraTunerApplication
+    val bluetoothConnection = app.bluetoothAudio.connection
     private val microsoundDao = app.database.microsoundDao()
     private val preferences = app.preferencesDataStore
 
-    val microsounds: StateFlow<List<MicrosoundEntity>> = microsoundDao.getAllMicrosoundsFlow()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    /** `null` до первого ответа БД, чтобы пустое состояние не мелькало на старте. */
+    val microsounds: StateFlow<List<MicrosoundEntity>?> = microsoundDao.getAllMicrosoundsFlow()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val quietHours: StateFlow<QuietHoursSettings> = preferences.quietHoursFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), QuietHoursSettings())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, QuietHoursSettings())
 
     /** Закреплённый микрозвук «Включение колонки» (DataStore). */
     val pinnedMicrosound: StateFlow<PinnedMicrosoundSettings> = preferences.pinnedMicrosoundFlow
         .stateIn(
             viewModelScope,
-            SharingStarted.WhileSubscribed(5000),
+            SharingStarted.Eagerly,
             PinnedMicrosoundSettings()
         )
 

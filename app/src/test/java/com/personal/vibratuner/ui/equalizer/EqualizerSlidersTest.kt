@@ -15,6 +15,18 @@ class EqualizerSlidersTest {
     private val ruPercent = 0f..100f
 
     @Test
+    fun echoHasFiveReducedTicksAndKeepsIntermediateDelays() {
+        val delay = EqualizerSliders.ECHO_DELAY
+        assertEquals(listOf(0f, 250f, 500f, 750f, 1000f), delay.ticks)
+        assertEquals(0f, delay.snap(16f), 0f)
+        assertEquals("100 мс не притягивается к соседним рискам", 100f, delay.snap(100f), 0f)
+        for (tick in listOf(250, 500, 750, 1000)) {
+            assertEquals(tick.toFloat(), delay.snap(tick - 15f), 0f)
+            assertEquals(tick - 80f, delay.snap(tick - 80f), 0f)
+        }
+    }
+
+    @Test
     fun evenlySpacedTicks_startEndAndStep() {
         assertEquals(
             listOf(0f, 20f, 40f, 60f, 80f, 100f),

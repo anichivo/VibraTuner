@@ -10,7 +10,4 @@ package com.personal.vibratuner.data.local.db
 object AlarmTrackReference {
     /** Сброс ссылок на конкретный удаляемый трек. */
     const val CLEAR_BY_TRACK_ID_SQL = "UPDATE alarms SET trackId = NULL WHERE trackId = ?"
-
-    /** Сброс всех ссылок при полной очистке библиотеки. */
-    const val CLEAR_ALL_SQL = "UPDATE alarms SET trackId = NULL WHERE trackId IS NOT NULL"
 }

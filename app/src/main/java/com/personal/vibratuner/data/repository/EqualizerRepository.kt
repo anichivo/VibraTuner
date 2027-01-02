@@ -5,6 +5,8 @@ import com.personal.vibratuner.data.local.datastore.EqualizerSettingsStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Единая точка чтения/записи настроек эквалайзера. Значения санитизируются и на
@@ -24,10 +26,30 @@ class EqualizerRepository(private val store: EqualizerSettingsStore) {
 
     suspend fun setSpeed(speed: Float) = save { it.copy(speed = speed) }
 
-    suspend fun setBoostSystemVolume(boost: Boolean) = save { it.copy(boostSystemVolume = boost) }
+    suspend fun setEchoDelayMs(delayMs: Int) = save { it.copy(echoDelayMs = delayMs) }
+
+    suspend fun applyPreset(
+        bassPercent: Int,
+        treblePercent: Int,
+        overboostPercent: Int,
+        echoDelayMs: Int
+    ) = save {
+        it.copy(
+            bassPercent = bassPercent,
+            treblePercent = treblePercent,
+            overboostPercent = overboostPercent,
+            echoDelayMs = echoDelayMs
+        )
+    }
+
+    suspend fun setScheduledFromMax(fromMax: Boolean) = save { it.copy(scheduledFromMax = fromMax) }
+
+    private val saveMutex = Mutex()
 
     private suspend fun save(transform: (EqualizerSettings) -> EqualizerSettings) {
-        val current = settings.first()
-        store.save(EqualizerSettings.sanitize(transform(current)))
+        saveMutex.withLock {
+            val current = settings.first()
+            store.save(EqualizerSettings.sanitize(transform(current)))
+        }
     }
 }

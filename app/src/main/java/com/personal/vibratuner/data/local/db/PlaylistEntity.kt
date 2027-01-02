@@ -27,6 +27,9 @@ data class PlaylistEntity(
         /** Фиксированный id системного плейлиста «Избранное». */
         const val FAVORITES_PLAYLIST_ID = 1L
 
+        /** Виртуальный плейлист с положительным id для существующих сеансов. */
+        const val GENERATED_PLAYLIST_ID = Long.MAX_VALUE
+
         /** Имя системного плейлиста в БД пустое: отображается строка из ресурсов. */
         const val FAVORITES_NAME = ""
 

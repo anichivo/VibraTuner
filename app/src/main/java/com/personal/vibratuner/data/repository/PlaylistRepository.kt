@@ -9,8 +9,16 @@ import com.personal.vibratuner.data.local.db.PlaylistNameValidator
 import com.personal.vibratuner.data.local.db.PlaylistSummary
 import com.personal.vibratuner.data.local.db.PlaylistTrackEntity
 import com.personal.vibratuner.data.local.db.PlaylistTrackInput
+import com.personal.vibratuner.data.local.db.TrackUriNormalizer
+import com.personal.vibratuner.data.local.db.TrackEntity
+import com.personal.vibratuner.data.local.db.TrackSource
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -31,8 +39,19 @@ import kotlinx.coroutines.sync.withLock
  */
 class PlaylistRepository(
     private val dao: PlaylistDao,
-    private val alarmDao: AlarmDao
+    private val alarmDao: AlarmDao,
+    library: Flow<List<TrackEntity>> = flowOf(emptyList())
 ) {
+    // Состав всегда совпадает с библиотекой, в том числе после удаления последнего
+    // файла. Отдельных записей в playlists / playlist_tracks для него нет.
+    private val generated = library.map { tracks ->
+        tracks.filter { it.source == TrackSource.GENERATED.value }.map {
+            PlaylistTrackEntity(
+                id = it.id, playlistId = PlaylistEntity.GENERATED_PLAYLIST_ID,
+                trackUri = it.uri, title = it.title, addedAt = it.dateAdded
+            )
+        }
+    }.distinctUntilChanged().flowOn(Dispatchers.Default)
 
     /** Сериализует ♥: два быстрых нажатия не должны дать «прочитал-вставил» гонку. */
     private val favoriteMutex = Mutex()
@@ -41,17 +60,22 @@ class PlaylistRepository(
     private val catalogMutex = Mutex()
 
     /** Сводка плейлистов: «Избранное» первым, затем по дате создания. */
-    fun playlistsWithCounts(): Flow<List<PlaylistSummary>> = dao.playlistsWithCounts()
+    fun playlistsWithCounts(): Flow<List<PlaylistSummary>> =
+        combine(dao.playlistsWithCounts(), generated) { playlists, tracks ->
+            if (tracks.isEmpty()) playlists else playlists + PlaylistSummary(
+                PlaylistEntity.GENERATED_PLAYLIST_ID, "", isSystem = true, trackCount = tracks.size
+            )
+        }
 
     /**
      * Локальные плейлисты библиотеки: «Избранное», пользовательские и добавленные
      * из каталога. Тот же набор и порядок, что у [playlistsWithCounts].
      */
-    fun observeLibraryPlaylists(): Flow<List<PlaylistSummary>> = dao.playlistsWithCounts()
+    fun observeLibraryPlaylists(): Flow<List<PlaylistSummary>> = playlistsWithCounts()
 
     /** Треки плейлиста по порядку `addedAt ASC, id ASC`. */
     fun observePlaylistTracks(playlistId: Long): Flow<List<PlaylistTrackEntity>> =
-        dao.tracksOf(playlistId)
+        if (playlistId == PlaylistEntity.GENERATED_PLAYLIST_ID) generated else dao.tracksOf(playlistId)
 
     /**
      * Стабильные id плейлистов каталога, уже добавленных в библиотеку.
@@ -89,10 +113,11 @@ class PlaylistRepository(
             usage.associate { it.playlistId to it.alarmCount }
         }
 
-    fun tracksOf(playlistId: Long): Flow<List<PlaylistTrackEntity>> = dao.tracksOf(playlistId)
+    fun tracksOf(playlistId: Long): Flow<List<PlaylistTrackEntity>> = observePlaylistTracks(playlistId)
 
     /** Однократное чтение для координатора (не подписка). */
     suspend fun getTracksOnce(playlistId: Long): List<PlaylistTrackEntity> {
+        if (playlistId == PlaylistEntity.GENERATED_PLAYLIST_ID) return generated.first()
         dao.ensureSystemPlaylist()
         return dao.getTracksOnce(playlistId)
     }
@@ -103,6 +128,10 @@ class PlaylistRepository(
      * read-only экрана под другим ключом (`PlaylistDownloadKeys`).
      */
     suspend fun getPlaylistOnce(playlistId: Long): PlaylistEntity? {
+        if (playlistId == PlaylistEntity.GENERATED_PLAYLIST_ID) {
+            val first = generated.first().firstOrNull() ?: return null
+            return PlaylistEntity(playlistId, "", isSystem = true, createdAt = first.addedAt)
+        }
         dao.ensureSystemPlaylist()
         return dao.getPlaylist(playlistId)
     }
@@ -132,35 +161,20 @@ class PlaylistRepository(
     }
 
     /** Добавляет трек; дубликат по URI молча игнорируется (false). */
-    suspend fun addTrack(playlistId: Long, track: PlaylistTrackInput): Boolean {
+    suspend fun addTrackToPlaylist(playlistId: Long, track: PlaylistTrackInput): Boolean {
         dao.ensureSystemPlaylist()
         if (dao.getPlaylist(playlistId) == null) return false
         return dao.insertTrack(playlistId, track, System.currentTimeMillis()) != -1L
-    }
-
-    /** Добавляет трек в плейлист; дубликат по URI молча игнорируется (false). */
-    suspend fun addTrackToPlaylist(playlistId: Long, track: PlaylistTrackInput): Boolean =
-        addTrack(playlistId, track)
-
-    /** Добавляет пачку; возвращает число реально добавленных треков. */
-    suspend fun addTracks(playlistId: Long, tracks: List<PlaylistTrackInput>): Int {
-        dao.ensureSystemPlaylist()
-        if (tracks.isEmpty() || dao.getPlaylist(playlistId) == null) return 0
-        return dao.insertTracks(playlistId, tracks, System.currentTimeMillis())
-    }
-
-    /** Удаляет трек из плейлиста; возвращает true, если строка существовала. */
-    suspend fun removeTrack(playlistId: Long, trackUri: String): Boolean {
-        dao.ensureSystemPlaylist()
-        return dao.deleteTrack(playlistId, trackUri) > 0
     }
 
     /**
      * Убирает трек ТОЛЬКО из плейлиста: сам трек в библиотеке и его связи
      * с другими плейлистами не меняются. true — связь существовала.
      */
-    suspend fun removeTrackFromPlaylist(playlistId: Long, trackUri: String): Boolean =
-        removeTrack(playlistId, trackUri)
+    suspend fun removeTrackFromPlaylist(playlistId: Long, trackUri: String): Boolean {
+        dao.ensureSystemPlaylist()
+        return dao.deleteTrack(playlistId, trackUri) > 0
+    }
 
     /**
      * Переносит трек из одного плейлиста в другой ОДНОЙ транзакцией.
@@ -230,7 +244,8 @@ class PlaylistRepository(
      */
     suspend fun referencedTrackUris(trackUris: Set<String>): Set<String> {
         if (trackUris.isEmpty()) return emptySet()
-        return allPlaylistTrackUris().first().intersect(trackUris)
+        val normalized = trackUris.mapTo(mutableSetOf()) { TrackUriNormalizer.normalize(it) }
+        return allPlaylistTrackUris().first().intersect(normalized)
     }
 
     /**

@@ -32,7 +32,9 @@ class EqualizerViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun onEnabledChanged(enabled: Boolean) = editor.setEnabled(enabled)
 
-    fun onBoostSystemVolumeChanged(boost: Boolean) = editor.setBoostSystemVolume(boost)
+    fun onEchoDelayChanged(value: Float) = editor.onSliderChanged(EqualizerControl.ECHO_DELAY, value)
+
+    fun onScheduledFromMaxChanged(fromMax: Boolean) = editor.setScheduledFromMax(fromMax)
 
     fun onPresetSelected(preset: EqualizerPreset) = editor.selectPreset(preset)
 

@@ -1,8 +1,11 @@
 package com.personal.vibratuner.data.remote
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -51,6 +54,18 @@ class PlaylistIconCache(
     /** Сериализует обновления кеша: два параллельных sync не мешают друг другу. */
     private val mutex = Mutex()
 
+    /** Очищает кеш иконок на диске и сбрасывает состояние в памяти. */
+    suspend fun clear() {
+        withContext(ioDispatcher) {
+            mutex.withLock {
+                runCatching {
+                    directory.listFiles()?.forEach { it.delete() }
+                }.onFailure { Log.w(TAG, "Не удалось очистить кеш иконок: ${it.message}") }
+                _files.value = emptyMap()
+            }
+        }
+    }
+
     /**
      * Приводит кеш в соответствие со ссылками текущего каталога.
      *
@@ -68,8 +83,9 @@ class PlaylistIconCache(
         }
     }
 
-    private fun runSync(references: Collection<String>, allowDownloads: Boolean) {
+    private suspend fun runSync(references: Collection<String>, allowDownloads: Boolean) {
         try {
+            currentCoroutineContext().ensureActive()
             if (!directory.isDirectory && !directory.mkdirs()) {
                 Log.w(TAG, "Кеш иконок каталога недоступен: ${directory.absolutePath}")
                 return
@@ -103,8 +119,9 @@ class PlaylistIconCache(
             var downloaded = 0
             var failed = 0
             if (allowDownloads) {
-                targets.forEach { (reference, file) ->
-                    if (available.containsKey(reference)) return@forEach
+                for ((reference, file) in targets) {
+                    currentCoroutineContext().ensureActive()
+                    if (available.containsKey(reference)) continue
                     if (downloadOne(reference, file)) {
                         downloaded++
                         _files.update { current -> current + (reference to file) }
@@ -125,7 +142,7 @@ class PlaylistIconCache(
                     "скачано $downloaded, ошибок $failed, удалено $removed, " +
                     "режим ${if (allowDownloads) "сеть" else "только кеш"}"
             )
-        } catch (e: java.util.concurrent.CancellationException) {
+        } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "Иконки каталога не обновлены: ${e.message ?: e.javaClass.simpleName}")

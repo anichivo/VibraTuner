@@ -37,19 +37,16 @@ import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -62,11 +59,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.lifecycle.viewmodel.initializer
-import androidx.lifecycle.viewmodel.viewModelFactory
 import com.personal.vibratuner.R
 import com.personal.vibratuner.VibraTunerApplication
+import com.personal.vibratuner.audio.coordinator.PlaybackOrigin
 import com.personal.vibratuner.data.download.PlaylistDownloadKeys
 import com.personal.vibratuner.data.download.PlaylistDownloadState
 import com.personal.vibratuner.data.download.SingleTrackDownloadState
@@ -87,16 +84,19 @@ import com.personal.vibratuner.ui.components.TrackPlaybackIndicator
 import com.personal.vibratuner.ui.components.TrackRowAction
 import com.personal.vibratuner.ui.components.TrackRowContext
 import com.personal.vibratuner.ui.components.TrackRowMenu
+import com.personal.vibratuner.data.local.generated.GeneratedTrack
 import com.personal.vibratuner.ui.components.durationMinutesRoundedUp
 import com.personal.vibratuner.ui.components.formatDurationWords
-import com.personal.vibratuner.ui.components.formatTrackDuration
+import com.personal.vibratuner.ui.components.formatTrackSubtitle
 import com.personal.vibratuner.ui.components.rememberDownloadedTrackUris
+import com.personal.vibratuner.ui.components.rememberRelativeTimeNowMs
 import com.personal.vibratuner.ui.components.singleTrackDownloadStatus
+import com.personal.vibratuner.ui.music.ActiveTrackPlayback
 import com.personal.vibratuner.ui.music.MusicViewModel
 import com.personal.vibratuner.ui.schedule.AlarmEditDialog
 import com.personal.vibratuner.ui.schedule.ScheduleViewModel
 import com.personal.vibratuner.ui.components.rememberSoundPreview
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 
 /**
  * Маршрут экрана плейлиста: аргумент — [playlistId] (id строки из `playlists`).
@@ -107,48 +107,52 @@ fun PlaylistScreenRoute(
     playlistId: Long,
     contentPadding: PaddingValues,
     snackbarHostState: SnackbarHostState,
+    onShowSnackbar: (String) -> Unit,
     playerViewModel: MusicViewModel,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    viewModel: PlaylistViewModel = viewModel(),
     scheduleViewModel: ScheduleViewModel = viewModel()
 ) {
     val app = LocalContext.current.applicationContext as VibraTunerApplication
     val downloadManager = app.trackDownloads
-    val viewModel: PlaylistViewModel = viewModel(
-        key = "playlist-$playlistId",
-        factory = viewModelFactory {
-            initializer { PlaylistViewModel(app, playlistId) }
-        }
-    )
-    val state by viewModel.state.collectAsState()
-    val downloadState by viewModel.downloadState.collectAsState()
+    // Синхронный вызов до сбора state: при восстановлении маршрута или повторном
+    // открытии первый кадр сразу получает кешированное состояние.
+    remember(playlistId) {
+        viewModel.openPlaylist(playlistId)
+        true
+    }
+    DisposableEffect(playlistId) {
+        viewModel.openPlaylist(playlistId)
+        onDispose { viewModel.closePlaylist(playlistId) }
+    }
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    val downloadState by viewModel.downloadState.collectAsStateWithLifecycle()
     // Stage 2: отдельные загрузки треков живут в менеджере приложения, поэтому
     // индикатор в строке переживает рекомпозицию и повторный вход на экран.
-    val singleTrackDownloads by downloadManager.trackStates.collectAsState()
+    val singleTrackDownloads by downloadManager.trackStates.collectAsStateWithLifecycle()
+    val trackUris = remember(state.tracks) { state.tracks.map { it.trackUri } }
     val downloadedTrackUris = rememberDownloadedTrackUris(
         downloads = downloadManager,
-        urls = state.tracks.map { it.trackUri }
+        urls = trackUris
     )
-    // Текущий трек и play/pause — из единственного `MusicViewModel`
-    // (serviceState сервиса/координатора); второй источник не создаётся.
-    val playerState by playerViewModel.uiState.collectAsState()
-    // Одноразовое событие от тела мини-плеера: прокрутка к играющему треку.
-    var scrollToTrackRequest by remember { mutableStateOf(0L) }
-    LaunchedEffect(playerViewModel) {
-        playerViewModel.scrollToActiveTrack.collect { scrollToTrackRequest++ }
+    // Текущий трек и play/pause — узкий срез из единственного `MusicViewModel`
+    // (экран не перерисовывается от таймера сна, ♥ и состояния медиатеки).
+    val activePlayback by playerViewModel.activeTrackPlayback
+        .collectAsStateWithLifecycle(ActiveTrackPlayback())
+    // Одноразовый запрос от мини-плеера: фокус на играющем треке после загрузки.
+    val focusRequest by playerViewModel.focusActiveTrack.collectAsStateWithLifecycle()
+    val matchingFocusRequest = focusRequest?.takeIf {
+        it.origin == PlaybackOrigin.LocalPlaylist(playlistId)
     }
-    val favoritesTitle = stringResource(R.string.playlist_favorites_name)
-    val displayTitle = if (state.isSystem) favoritesTitle else state.title.orEmpty()
+    val displayTitle = playlistTitle(playlistId, state.title)
 
-    val scope = rememberCoroutineScope()
     // ОДИН нижний лист выбора плейлиста на экран плейлиста.
     var pickerRequest by remember { mutableStateOf<PlaylistPickerRequest?>(null) }
     val removedMessage = stringResource(R.string.playlist_removed_snackbar)
     val deletedMessage = stringResource(R.string.playlist_deleted_snackbar)
 
     // «Запланировать»: тот же единый редактор будильника, плейлист уже выбран.
-    val alarmTracks by scheduleViewModel.tracks.collectAsState()
-    val playlists by scheduleViewModel.playlistList.collectAsState()
     var showAlarmDialog by rememberSaveable { mutableStateOf(false) }
     val alarmCreatedMessage = stringResource(R.string.alarm_created_snackbar)
 
@@ -162,10 +166,8 @@ fun PlaylistScreenRoute(
 
     LaunchedEffect(state.isMissing) {
         if (state.isMissing) {
-            snackbarHostState.showSnackbar(
-                message = deletedMessage,
-                duration = SnackbarDuration.Short
-            )
+            matchingFocusRequest?.let { playerViewModel.consumeFocusActiveTrack(it.requestId) }
+            onShowSnackbar(deletedMessage)
             onBack()
         }
     }
@@ -187,7 +189,7 @@ fun PlaylistScreenRoute(
         // Stage 2: отдельная загрузка трека каталога — меню строки и индикатор.
         downloadedTrackUris = downloadedTrackUris,
         singleTrackDownloads = singleTrackDownloads,
-        onTrackDownload = viewModel::downloadTrack,
+        canDownloadTrack = true,
         onRenameClick = if (canRename) {
             { showRenameDialog = true }
         } else {
@@ -195,7 +197,7 @@ fun PlaylistScreenRoute(
         },
         onTrackClick = { track ->
             // Тап по активному треку — существующая команда play/pause.
-            if (playerState.currentTrack?.uri == track.trackUri) {
+            if (activePlayback.uri == track.trackUri) {
                 playerViewModel.onPlayPauseClick()
             } else {
                 viewModel.onTrackClick(track)
@@ -207,6 +209,7 @@ fun PlaylistScreenRoute(
         trackMenuContext = TrackRowContext.InPlaylist(playlistId),
         onTrackMenuAction = { track, action ->
             when (action) {
+                TrackRowAction.EDIT_GENERATED -> playerViewModel.editGeneratedTrack(track.trackUri)
                 TrackRowAction.ADD_TO_PLAYLIST -> {
                     pickerRequest = PlaylistPickerRequest(
                         mode = PlaylistPickerMode.ADD,
@@ -224,13 +227,8 @@ fun PlaylistScreenRoute(
 
                 // Удаление ТОЛЬКО связи: без подтверждения и без удаления файла.
                 TrackRowAction.REMOVE_FROM_PLAYLIST -> {
-                    viewModel.onRemoveTrack(track, playerState.currentTrack?.uri)
-                    scope.launch {
-                        snackbarHostState.showSnackbar(
-                            message = removedMessage,
-                            duration = SnackbarDuration.Short
-                        )
-                    }
+                    viewModel.onRemoveTrack(track, activePlayback.uri)
+                    onShowSnackbar(removedMessage)
                 }
 
                 // Stage 2: скачивается только этот трек (не плейлист целиком).
@@ -244,16 +242,21 @@ fun PlaylistScreenRoute(
                 TrackRowAction.DELETE_TRACK -> Unit
             }
         },
-        activeTrackUri = playerState.currentTrack?.uri,
-        activeTrackIsPlaying = playerState.isPlaying,
-        scrollToActiveTrackRequest = scrollToTrackRequest,
+        activeTrackUri = activePlayback.uri,
+        activeTrackIsPlaying = activePlayback.isPlaying,
+        focusRequestId = matchingFocusRequest?.requestId,
+        focusTrackUri = matchingFocusRequest?.trackUri,
+        focusReady = !state.isLoading && state.playlistId == playlistId,
+        onFocusConsumed = playerViewModel::consumeFocusActiveTrack,
         modifier = modifier
     )
 
-    // Предпрослушивание в окне выбора мелодии идёт через тот же координатор
-    // сервиса (привязка уже существующего playerViewModel, второго плеера нет).
-    val soundPreview = rememberSoundPreview(playerViewModel)
+    // Предпрослушивание и подписки на данные редактора включаются только пока
+    // окно создания сеанса открыто — обычный просмотр плейлиста не слушает их.
     if (showAlarmDialog) {
+        val alarmTracks by scheduleViewModel.tracks.collectAsStateWithLifecycle()
+        val playlists by scheduleViewModel.playlistList.collectAsStateWithLifecycle()
+        val soundPreview = rememberSoundPreview(playerViewModel)
         AlarmEditDialog(
             initialAlarm = null,
             tracks = alarmTracks,
@@ -266,12 +269,7 @@ fun PlaylistScreenRoute(
             onSave = { draft ->
                 showAlarmDialog = false
                 scheduleViewModel.saveAlarm(id = 0, draft = draft)
-                scope.launch {
-                    snackbarHostState.showSnackbar(
-                        message = alarmCreatedMessage,
-                        duration = SnackbarDuration.Short
-                    )
-                }
+                onShowSnackbar(alarmCreatedMessage)
             }
         )
     }
@@ -309,6 +307,7 @@ fun PlaylistContent(
     displayTitle: String,
     contentPadding: PaddingValues,
     onBack: () -> Unit,
+    modifier: Modifier = Modifier,
     /**
      * «Запланировать» в шапке. null — кнопки нет. Плейлист каталога «От автора»
      * планируется так же, как локальный: добавлять его в «Мою коллекцию» и
@@ -342,8 +341,8 @@ fun PlaylistContent(
      * при рекомпозиции и повторном входе на экран.
      */
     singleTrackDownloads: Map<String, SingleTrackDownloadState> = emptyMap(),
-    /** Stage 2: «Скачать» один трек; null — действие недоступно. */
-    onTrackDownload: ((PlaylistTrackUi) -> Unit)? = null,
+    /** Stage 2: доступно ли скачивание отдельного трека из меню строки. */
+    canDownloadTrack: Boolean = false,
     onTrackClick: (PlaylistTrackUi) -> Unit,
     onFavoriteToggle: (PlaylistTrackUi) -> Unit,
     /**
@@ -364,35 +363,41 @@ fun PlaylistContent(
      * же Snackbar. null — действия нет (плейлист уже добавлен или локальный).
      */
     onAddToLibraryClick: (() -> Unit)? = null,
-    modifier: Modifier = Modifier,
     /** URI текущего трека из единственного `MusicViewModel`; null — тишина. */
     activeTrackUri: String? = null,
     activeTrackIsPlaying: Boolean = false,
-    /** Счётчик одноразового запроса «прокрутить к текущему треку». */
-    scrollToActiveTrackRequest: Long = 0L
+    /** Одноразовый запрос «прокрутить к треку» из мини-плеера; null — нет запроса. */
+    focusRequestId: Long? = null,
+    focusTrackUri: String? = null,
+    /** true, когда список именно этого плейлиста загружен и готов к прокрутке. */
+    focusReady: Boolean = !state.isLoading,
+    onFocusConsumed: (Long) -> Unit = {}
 ) {
     val dimens = AppTheme.dimens
     val bannerAnimationDurationMs = dimens.addBannerAnimationDurationMs
     val listState = rememberLazyListState()
+    val hasGeneratedDates = remember(state.tracks) { state.tracks.any { it.createdAtMs > 0L } }
+    val nowMs = rememberRelativeTimeNowMs(enabled = hasGeneratedDates)
     val latestState by rememberUpdatedState(state)
     val latestActiveTrackUri by rememberUpdatedState(activeTrackUri)
 
     // Управление загрузкой: «Скачать» имеет смысл только когда в плейлисте есть
     // треки, которые вообще скачиваются (https), — content:// файлы уже на устройстве.
-    val canDownload = remember(state.tracks) {
-        PlaylistDownloadKeys.hasDownloadableTracks(state.tracks.map { it.trackUri })
+    val trackUris = remember(state.tracks) { state.tracks.map { it.trackUri } }
+    val canDownload = remember(trackUris) {
+        PlaylistDownloadKeys.hasDownloadableTracks(trackUris)
     }
     val showScheduleControl = onSchedule != null
     val showDownloadControl = onDownloadClick != null && canDownload
-    val isDownloading = downloadState?.isRunning == true
+    val activeDownload = downloadState?.takeIf { it.isRunning }
+    val isDownloading = activeDownload != null
     // Part 3, задача 2: «всё скачано» выводится из ФАКТИЧЕСКИХ файлов (список
     // пересчитывается по `fileGeneration` менеджера), а не из разового
     // `downloadState`. Поэтому подпись кнопки сразу меняется после завершения
     // загрузки и после удаления одного трека через меню «⋮» (задача 1).
-    val allDownloaded = PlaylistDownloadKeys.allDownloadableDownloaded(
-        state.tracks.map { it.trackUri },
-        downloadedTrackUris
-    )
+    val allDownloaded = remember(trackUris, downloadedTrackUris) {
+        PlaylistDownloadKeys.allDownloadableDownloaded(trackUris, downloadedTrackUris)
+    }
     val showDeleteDownloads = allDownloaded &&
         !isDownloading &&
         onDeleteDownloadedClick != null
@@ -415,21 +420,44 @@ fun PlaylistContent(
     val showAddBannerItem = state.showAddReminder || addBannerShownOnce
     val latestShowAddBannerItem by rememberUpdatedState(showAddBannerItem)
 
-    // Тап по телу мини-плеера: плавно прокрутить список к играющему треку.
-    // Если его нет в этом плейлисте — ничего не делаем (без навигации и тостов).
-    LaunchedEffect(scrollToActiveTrackRequest) {
-        if (scrollToActiveTrackRequest == 0L) return@LaunchedEffect
-        val activeUri = latestActiveTrackUri ?: return@LaunchedEffect
-        val trackIndex = latestState.tracks.indexOfFirst { it.trackUri == activeUri }
-        if (trackIndex < 0) return@LaunchedEffect
-        listState.animateScrollToItem(
-            playlistTracksStartIndex(
-                state = latestState,
-                hasScheduleControl = showScheduleControl,
-                hasDownloadControl = showDownloadControl,
-                hasAddBanner = latestShowAddBannerItem
-            ) + trackIndex
-        )
+    val latestOnFocusConsumed by rememberUpdatedState(onFocusConsumed)
+
+    // Тап по названию в мини-плеере: дождаться загрузки плейлиста и прокрутить к треку.
+    // Запрос снимаем ПОСЛЕ завершения прокрутки (в finally), чтобы обнуление
+    // focusRequestId не отменило анимацию animateScrollToItem на полпути.
+    LaunchedEffect(focusRequestId, focusReady) {
+        val requestId = focusRequestId ?: return@LaunchedEffect
+        if (!focusReady || latestState.isLoading) return@LaunchedEffect
+        val targetUri = focusTrackUri ?: latestActiveTrackUri
+        try {
+            if (targetUri != null) {
+                val trackIndex = latestState.tracks.indexOfFirst { it.trackUri == targetUri }
+                if (trackIndex >= 0) {
+                    listState.animateScrollToItem(
+                        playlistTracksStartIndex(
+                            state = latestState,
+                            hasScheduleControl = showScheduleControl,
+                            hasDownloadControl = showDownloadControl,
+                            hasAddBanner = latestShowAddBannerItem
+                        ) + trackIndex
+                    )
+                }
+            }
+        } finally {
+            latestOnFocusConsumed(requestId)
+        }
+    }
+
+    // Не показываем индикатор загрузки на первые 150 мс: быстрое чтение БД
+    // не должно моргать спиннером на один кадр.
+    var showLoadingIndicator by remember { mutableStateOf(false) }
+    LaunchedEffect(state.isLoading) {
+        if (state.isLoading) {
+            delay(150L)
+            showLoadingIndicator = true
+        } else {
+            showLoadingIndicator = false
+        }
     }
 
     // Фон экрана плейлиста (часть 4): мягкий вертикальный градиент от лёгкого
@@ -437,13 +465,21 @@ fun PlaylistContent(
     // уходит под статус-бар (edge-to-edge), а список прокручивается поверх него.
     // Ниже доли `playlistGradientEndFraction` цвет уже сплошной background.
     val background = MaterialTheme.colorScheme.background
-    val backgroundBrush = Brush.verticalGradient(
-        colorStops = arrayOf(
-            0f to MaterialTheme.colorScheme.primary.copy(alpha = dimens.playlistGradientTopAlpha),
-            dimens.playlistGradientEndFraction to background,
-            1f to background
+    val primary = MaterialTheme.colorScheme.primary
+    val backgroundBrush = remember(
+        primary,
+        background,
+        dimens.playlistGradientTopAlpha,
+        dimens.playlistGradientEndFraction
+    ) {
+        Brush.verticalGradient(
+            colorStops = arrayOf(
+                0f to primary.copy(alpha = dimens.playlistGradientTopAlpha),
+                dimens.playlistGradientEndFraction to background,
+                1f to background
+            )
         )
-    )
+    }
 
     Box(
         modifier = modifier
@@ -458,7 +494,7 @@ fun PlaylistContent(
             contentPadding = contentPadding,
             verticalArrangement = Arrangement.spacedBy(dimens.spacingSm)
         ) {
-            item {
+            item(key = "playlist_header", contentType = "header") {
                 Spacer(modifier = Modifier.height(dimens.spacingSm))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -479,31 +515,33 @@ fun PlaylistContent(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
-                        val trackCountText = pluralStringResource(
-                            R.plurals.playlist_track_count,
-                            state.tracks.size,
-                            state.tracks.size
-                        )
-                        // Итоговая длительность добавляется, только если известна
-                        // у всех треков (иначе это была бы неполная сумма).
-                        val totalDurationMs = playlistTotalDurationMs(state.tracks)
-                        Text(
-                            text = if (totalDurationMs != null) {
-                                stringResource(
-                                    R.string.playlist_summary_format,
-                                    trackCountText,
-                                    formatDurationWords(
-                                        durationMinutesRoundedUp(totalDurationMs)
+                        if (!state.isLoading) {
+                            val trackCountText = pluralStringResource(
+                                R.plurals.playlist_track_count,
+                                state.tracks.size,
+                                state.tracks.size
+                            )
+                            // Итоговая длительность добавляется, только если известна
+                            // у всех треков (иначе это была бы неполная сумма).
+                            val totalDurationMs = playlistTotalDurationMs(state.tracks)
+                            Text(
+                                text = if (totalDurationMs != null) {
+                                    stringResource(
+                                        R.string.playlist_summary_format,
+                                        trackCountText,
+                                        formatDurationWords(
+                                            durationMinutesRoundedUp(totalDurationMs)
+                                        )
                                     )
-                                )
-                            } else {
-                                trackCountText
-                            },
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                                } else {
+                                    trackCountText
+                                },
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
 
                     // Меню «⋮» шапки: только «Переименовать» у локального
@@ -526,7 +564,7 @@ fun PlaylistContent(
             // Пустое/отсутствующее описание не рисует ни контейнера, ни отступа.
             val description = state.description?.takeIf { it.isNotBlank() }
             if (description != null) {
-                item {
+                item(key = "playlist_description", contentType = "description") {
                     PlaylistDescription(text = description)
                 }
             }
@@ -536,7 +574,7 @@ fun PlaylistContent(
             // затухание + уменьшение высоты — ровно тогда, когда плейлист реально
             // появился в библиотеке (признак `state.showAddReminder`).
             if (showAddBannerItem) {
-                item {
+                item(key = "playlist_add_banner", contentType = "add_banner") {
                     AnimatedVisibility(
                         visible = state.showAddReminder,
                         enter = fadeIn(animationSpec = tween(bannerAnimationDurationMs)) +
@@ -556,11 +594,11 @@ fun PlaylistContent(
 
             // «Запланировать» — единая кнопка и для локального плейлиста, и для
             // плейлиста каталога «От автора»: в библиотеку его добавлять не нужно.
-            if (showScheduleControl) {
-                item {
+            if (!state.isLoading && onSchedule != null) {
+                item(key = "playlist_schedule", contentType = "action_button") {
                     AppOutlinedButton(
                         text = stringResource(R.string.playlist_schedule_action),
-                        onClick = { onSchedule?.invoke() },
+                        onClick = onSchedule,
                         icon = Icons.Default.Alarm,
                         enabled = state.tracks.isNotEmpty(),
                         modifier = Modifier.fillMaxWidth()
@@ -572,8 +610,8 @@ fun PlaylistContent(
             // Ручное скачивание: отдельная кнопка, доступная и локальному плейлисту,
             // и плейлисту каталога без копии в библиотеке. Пока идёт загрузка, та же
             // кнопка отменяет её; прогресс дублируется строкой «Скачивается… N%».
-            if (showDownloadControl) {
-                item {
+            if (!state.isLoading && onDownloadClick != null && canDownload) {
+                item(key = "playlist_download", contentType = "download_control") {
                     AppOutlinedButton(
                         text = stringResource(
                             when {
@@ -586,7 +624,7 @@ fun PlaylistContent(
                             when {
                                 isDownloading -> onCancelDownloadClick?.invoke()
                                 showDeleteDownloads -> showDeleteDownloadsDialog = true
-                                else -> onDownloadClick?.invoke()
+                                else -> onDownloadClick()
                             }
                         },
                         icon = when {
@@ -597,27 +635,11 @@ fun PlaylistContent(
                         enabled = state.tracks.isNotEmpty(),
                         modifier = Modifier.fillMaxWidth()
                     )
-                    if (isDownloading && downloadState != null) {
+                    if (activeDownload != null) {
                         Spacer(modifier = Modifier.height(dimens.spacingXs))
-                        LinearProgressIndicator(
-                            progress = { downloadState.progressFraction },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(dimens.playlistDownloadProgressHeight)
-                                .clip(RoundedCornerShape(dimens.radiusPill)),
-                            color = MaterialTheme.colorScheme.primary,
-                            trackColor = AppTheme.controlTrack
-                        )
-                        Spacer(modifier = Modifier.height(dimens.spacingXs))
-                        Text(
-                            text = stringResource(
-                                R.string.playlist_downloading_progress,
-                                downloadState.progressPercent
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                        TrackDownloadProgress(
+                            fraction = activeDownload.progressFraction,
+                            percent = activeDownload.progressPercent
                         )
                     } else if (allDownloaded) {
                         // Все файлы на устройстве: тихая отметка под кнопкой
@@ -631,7 +653,7 @@ fun PlaylistContent(
                             overflow = TextOverflow.Ellipsis
                         )
                     } else if (downloadState?.isFailed == true) {
-                        // Неполная загрузка: повтор — та же кнопка «Скачать» выше.
+                        // Неполная загрузка: повтор — та же кнопка «Скачать на устройство» выше.
                         // Part 3: ЕДИНЫЙ текст ошибки скачивания из strings.xml.
                         Spacer(modifier = Modifier.height(dimens.spacingXs))
                         Text(
@@ -641,13 +663,20 @@ fun PlaylistContent(
                             maxLines = 3,
                             overflow = TextOverflow.Ellipsis
                         )
+                    } else {
+                        Spacer(modifier = Modifier.height(dimens.spacingXs))
+                        Text(
+                            text = stringResource(R.string.playlist_download_offline_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                     Spacer(modifier = Modifier.height(dimens.spacingSm))
                 }
             }
 
-            if (state.isLoading) {
-                item {
+            if (state.isLoading && showLoadingIndicator) {
+                item(key = "playlist_loading", contentType = "loading") {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -663,7 +692,7 @@ fun PlaylistContent(
             }
 
             if (!state.isLoading && state.tracks.isEmpty()) {
-                item {
+                item(key = "playlist_empty", contentType = "empty_state") {
                     EmptyStateView(
                         icon = Icons.AutoMirrored.Filled.QueueMusic,
                         title = stringResource(R.string.playlist_empty_title),
@@ -679,7 +708,8 @@ fun PlaylistContent(
             if (!state.isLoading) {
                 items(
                     items = state.tracks,
-                    key = { it.trackUri }
+                    key = { it.trackUri },
+                    contentType = { "playlist_track_row" }
                 ) { track ->
                     // Активность — по стабильному URI из единственного serviceState.
                     val isActive = activeTrackUri != null && activeTrackUri == track.trackUri
@@ -689,10 +719,11 @@ fun PlaylistContent(
                         trackUri = track.trackUri,
                         downloaded = track.trackUri in downloadedTrackUris,
                         singleStates = singleTrackDownloads,
-                        canDownload = onTrackDownload != null
+                        canDownload = canDownloadTrack
                     )
                     PlaylistTrackRow(
                         track = track,
+                        nowMs = nowMs,
                         isActive = isActive,
                         isPlaying = isActive && activeTrackIsPlaying,
                         menuContext = trackMenuContext,
@@ -706,7 +737,7 @@ fun PlaylistContent(
                 }
             }
 
-            item {
+            item(key = "playlist_bottom_spacer", contentType = "spacer") {
                 Spacer(modifier = Modifier.height(dimens.spacingXl))
             }
         }
@@ -774,6 +805,7 @@ private fun PlaylistAddBanner(
 @Composable
 private fun PlaylistTrackRow(
     track: PlaylistTrackUi,
+    nowMs: Long,
     isActive: Boolean,
     isPlaying: Boolean,
     menuContext: TrackRowContext,
@@ -786,13 +818,22 @@ private fun PlaylistTrackRow(
 ) {
     val dimens = AppTheme.dimens
 
+    val rowShape = RoundedCornerShape(dimens.radiusMd)
     Surface(
         modifier = modifier
             .fillMaxWidth()
+            .clip(rowShape)
             .clickable(role = Role.Button, onClick = onClick),
-        shape = RoundedCornerShape(dimens.radiusMd),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(dimens.cardBorderWidth, MaterialTheme.colorScheme.outline)
+        shape = rowShape,
+        color = if (isActive) {
+            MaterialTheme.colorScheme.surfaceContainerHighest
+        } else {
+            MaterialTheme.colorScheme.surfaceContainer
+        },
+        border = BorderStroke(
+            dimens.cardBorderWidth,
+            if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+        )
     ) {
         Row(
             modifier = Modifier
@@ -817,16 +858,20 @@ private fun PlaylistTrackRow(
                 Text(
                     text = track.title,
                     style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    color = if (isActive) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 // Фидбек: вместо исполнителя — длительность трека на той же
-                // строке и тем же стилем. Неизвестная длительность не выводится.
-                val durationText = formatTrackDuration(track.durationMs)
-                if (durationText != null) {
+                // строке и тем же стилем. Для треков генератора рядом выводится дата создания.
+                val subtitleText = formatTrackSubtitle(track.durationMs, track.createdAtMs, nowMs)
+                if (subtitleText != null) {
                     Text(
-                        text = durationText,
+                        text = subtitleText,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -865,6 +910,7 @@ private fun PlaylistTrackRow(
             // Stage 2 добавляет «Скачать»/«Скачивается…»/«Скачано» для https-треков.
             TrackRowMenu(
                 context = menuContext,
+                generated = remember(track.trackUri) { GeneratedTrack.settings(track.trackUri) != null },
                 downloadStatus = downloadStatus,
                 onAction = onMenuAction
             )

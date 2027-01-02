@@ -1,6 +1,7 @@
 package com.personal.vibratuner.ui.playlist
 
 import androidx.compose.runtime.Immutable
+import com.personal.vibratuner.data.download.DownloadableTrack
 
 /**
  * Простое UI-состояние экрана плейлиста: НЕ зависит от Room и не содержит
@@ -9,6 +10,8 @@ import androidx.compose.runtime.Immutable
  */
 @Immutable
 data class PlaylistScreenState(
+    /** id загруженного локального плейлиста; null для read-only «От автора» и до загрузки. */
+    val playlistId: Long? = null,
     /** Имя из БД; null у системного «Любимое» — подпись берётся из strings.xml. */
     val title: String? = null,
     /**
@@ -44,5 +47,14 @@ data class PlaylistTrackUi(
      * 0 — неизвестна; итоговая длительность плейлиста тогда не показывается,
      * чтобы не подписывать неполную сумму словом «всего».
      */
-    val durationMs: Long = 0L
+    val durationMs: Long = 0L,
+    /** Дата создания трека генератора (epoch ms); 0 — не показывать. */
+    val createdAtMs: Long = 0L
+)
+
+internal fun PlaylistTrackUi.toDownloadableTrack() = DownloadableTrack(
+    url = trackUri,
+    title = title,
+    artist = artist?.takeIf { it.isNotBlank() },
+    durationMs = durationMs
 )

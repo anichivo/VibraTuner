@@ -47,7 +47,7 @@ class AppAudibilityTest {
                 timestampMs = 2_000L
             )
         )
-        assertTrue("Микрозвук слышен", coordinator.appIsAudible.value)
+        assertTrue("Микрозвуку нужна собственная системная громкость", coordinator.appIsAudible.value)
 
         coordinator.processEvent(CoordinatorEvent.MicroSoundCompleted(3_000L))
         assertTrue("После микрозвука музыка снова слышна", coordinator.appIsAudible.value)
@@ -60,7 +60,7 @@ class AppAudibilityTest {
                 timestampMs = 10_000L
             )
         )
-        assertTrue("Звук «Включение колонки» слышен", coordinator.appIsAudible.value)
+        assertTrue("Предзвук использует свою громкость", coordinator.appIsAudible.value)
 
         coordinator.processEvent(CoordinatorEvent.SpeakerOnSilenceStarted)
         assertFalse("10-секундная тишина: не слышно", coordinator.appIsAudible.value)

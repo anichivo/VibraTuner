@@ -1,10 +1,9 @@
 package com.personal.vibratuner.ui.equalizer
 
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -22,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Hearing
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Speaker
@@ -40,15 +40,15 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -57,11 +57,16 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.personal.vibratuner.R
 import com.personal.vibratuner.audio.eq.EqualizerMath
 import com.personal.vibratuner.theme.AppTheme
 import com.personal.vibratuner.ui.components.AppCard
+import com.personal.vibratuner.ui.components.appSliderColors
+import java.util.Locale
+import kotlin.math.abs
 
 /**
  * Экран «Эквалайзер» (часть 4): только чтение/запись `EqualizerRepository`.
@@ -80,19 +85,20 @@ fun EqualizerScreen(
     viewModel: EqualizerViewModel = viewModel()
 ) {
     val dimens = AppTheme.dimens
-    val settings by viewModel.settings.collectAsState()
-    val bandRange by viewModel.bandRange.collectAsState()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val bandRange by viewModel.bandRange.collectAsStateWithLifecycle()
+    val locale = LocalConfiguration.current.locales[0] ?: Locale.getDefault()
     val dbUnit = stringResource(R.string.equalizer_value_db)
-    val state = remember(settings, bandRange, dbUnit) {
-        equalizerScreenState(settings, bandRange, dbUnit)
+    val state = remember(settings, bandRange, dbUnit, locale) {
+        equalizerScreenState(settings, bandRange, dbUnit, locale)
     }
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .consumeWindowInsets(contentPadding)
-            .padding(contentPadding)
             .verticalScroll(rememberScrollState())
+            .padding(contentPadding)
             .padding(dimens.spacingMd)
     ) {
         Text(
@@ -101,105 +107,92 @@ fun EqualizerScreen(
             color = MaterialTheme.colorScheme.onBackground
         )
 
-        Spacer(modifier = Modifier.height(dimens.spacingLg))
+        Spacer(modifier = Modifier.height(dimens.spacingMd))
 
         EqualizerHeaderCard(
             enabled = settings.enabled,
             onEnabledChanged = viewModel::onEnabledChanged
         )
 
-        Spacer(modifier = Modifier.height(dimens.spacingMd))
+        Spacer(modifier = Modifier.height(dimens.spacingSm))
 
         EqualizerPresetRow(
             state = state,
             onPresetSelected = viewModel::onPresetSelected
         )
 
-        Spacer(modifier = Modifier.height(dimens.spacingMd))
+        Spacer(modifier = Modifier.height(dimens.spacingSm))
 
         EqualizerControlCard(
             icon = Icons.Default.Speaker,
             title = stringResource(R.string.equalizer_bass_title),
-            hint = stringResource(R.string.equalizer_bass_hint),
             valueLabel = state.bassLabel,
             sliderValue = settings.bassPercent.toFloat(),
             slider = EqualizerSliders.BASS,
             enabled = state.controlsEnabled,
             onValueChange = viewModel::onBassChanged,
             onValueChangeFinished = viewModel::onSliderChangeFinished,
-            onReset = { viewModel.onReset(EqualizerControl.BASS) },
-            resetContentDescription = stringResource(
-                R.string.equalizer_reset_description,
-                stringResource(R.string.equalizer_bass_title)
-            )
+            onReset = { viewModel.onReset(EqualizerControl.BASS) }
         )
 
-        Spacer(modifier = Modifier.height(dimens.spacingMd))
+        Spacer(modifier = Modifier.height(dimens.spacingSm))
 
         EqualizerControlCard(
             icon = Icons.Default.Hearing,
             title = stringResource(R.string.equalizer_treble_title),
-            hint = stringResource(R.string.equalizer_treble_hint),
             valueLabel = state.trebleLabel,
             sliderValue = settings.treblePercent.toFloat(),
             slider = EqualizerSliders.TREBLE,
             enabled = state.controlsEnabled,
             onValueChange = viewModel::onTrebleChanged,
             onValueChangeFinished = viewModel::onSliderChangeFinished,
-            onReset = { viewModel.onReset(EqualizerControl.TREBLE) },
-            resetContentDescription = stringResource(
-                R.string.equalizer_reset_description,
-                stringResource(R.string.equalizer_treble_title)
-            )
+            onReset = { viewModel.onReset(EqualizerControl.TREBLE) }
         )
 
-        Spacer(modifier = Modifier.height(dimens.spacingMd))
+        Spacer(modifier = Modifier.height(dimens.spacingSm))
 
         EqualizerControlCard(
             icon = Icons.AutoMirrored.Filled.VolumeUp,
             title = stringResource(R.string.equalizer_overboost_title),
-            hint = stringResource(R.string.equalizer_overboost_hint),
             valueLabel = state.overboostLabel,
             sliderValue = settings.overboostPercent.toFloat(),
             slider = EqualizerSliders.OVERBOOST,
             enabled = state.controlsEnabled,
             onValueChange = viewModel::onOverboostChanged,
             onValueChangeFinished = viewModel::onSliderChangeFinished,
-            onReset = { viewModel.onReset(EqualizerControl.OVERBOOST) },
-            resetContentDescription = stringResource(
-                R.string.equalizer_reset_description,
-                stringResource(R.string.equalizer_overboost_title)
-            )
+            onReset = { viewModel.onReset(EqualizerControl.OVERBOOST) }
         )
 
-        Spacer(modifier = Modifier.height(dimens.spacingMd))
+        Spacer(modifier = Modifier.height(dimens.spacingSm))
 
         EqualizerControlCard(
             icon = Icons.Default.Speed,
             title = stringResource(R.string.equalizer_speed_title),
-            hint = stringResource(R.string.equalizer_speed_hint),
             valueLabel = state.speedLabel,
             sliderValue = EqualizerMath.sliderFromSpeed(settings.speed),
             slider = EqualizerSliders.SPEED,
             enabled = state.controlsEnabled,
             onValueChange = viewModel::onSpeedSliderChanged,
             onValueChangeFinished = viewModel::onSliderChangeFinished,
-            onReset = { viewModel.onReset(EqualizerControl.SPEED) },
-            resetContentDescription = stringResource(
-                R.string.equalizer_reset_description,
-                stringResource(R.string.equalizer_speed_title)
-            )
+            onReset = { viewModel.onReset(EqualizerControl.SPEED) }
+        )
+
+        Spacer(modifier = Modifier.height(dimens.spacingSm))
+
+        EqualizerControlCard(
+            icon = Icons.Default.GraphicEq,
+            title = stringResource(R.string.equalizer_echo_title),
+            valueLabel = if (settings.echoDelayMs == 0) stringResource(R.string.equalizer_echo_off)
+                else EqualizerFormat.echoDelay(settings.echoDelayMs, stringResource(R.string.equalizer_value_ms)),
+            sliderValue = settings.echoDelayMs.toFloat(),
+            slider = EqualizerSliders.ECHO_DELAY,
+            enabled = state.controlsEnabled,
+            onValueChange = viewModel::onEchoDelayChanged,
+            onValueChangeFinished = viewModel::onSliderChangeFinished,
+            onReset = { viewModel.onReset(EqualizerControl.ECHO_DELAY) }
         )
 
         Spacer(modifier = Modifier.height(dimens.spacingMd))
-
-        EqualizerSystemVolumeCard(
-            checked = settings.boostSystemVolume,
-            enabled = state.controlsEnabled,
-            onCheckedChange = viewModel::onBoostSystemVolumeChanged
-        )
-
-        Spacer(modifier = Modifier.height(dimens.spacingLg))
     }
 }
 
@@ -219,7 +212,10 @@ private fun EqualizerHeaderCard(
         if (enabled) R.string.equalizer_switch_state_on else R.string.equalizer_switch_state_off
     )
 
-    AppCard(modifier = Modifier.fillMaxWidth()) {
+    AppCard(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = dimens.spacingMd, vertical = dimens.spacingSm)
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
@@ -236,7 +232,7 @@ private fun EqualizerHeaderCard(
                         if (enabled) R.string.equalizer_status_on
                         else R.string.equalizer_status_off
                     ),
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
@@ -284,7 +280,7 @@ private fun EqualizerPresetRow(
                 label = {
                     Text(
                         text = stringResource(preset.nameRes),
-                        style = MaterialTheme.typography.labelLarge
+                        style = MaterialTheme.typography.labelMedium
                     )
                 },
                 modifier = Modifier.heightIn(min = dimens.minTouchTarget),
@@ -308,15 +304,7 @@ private fun EqualizerPresetRow(
     }
 }
 
-/**
- * Слайдер регулятора с рисками и привязкой к круглым значениям.
- *
- * Материал 3 `Slider` с кастомной дорожкой (экспериментальный слот `track`,
- * эталон — полоса seek мини-плеера). Каждое движение пальца проходит через
- * чистую [EqualizerSliderSpec.snap]: рядом с риской значение «прилипает»,
- * между рисками остаётся непрерывным. Значение и запись настроек не
- * дублируются — в UI приходит уже сохранённое значение.
- */
+/** Обычный ползунок Material 3. Отметки не ограничивают плавную регулировку между ними. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun EqualizerSlider(
@@ -329,290 +317,162 @@ private fun EqualizerSlider(
     onValueChangeFinished: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val interactions = remember { MutableInteractionSource() }
+    val dims = AppTheme.dimens
+    val colors = MaterialTheme.colorScheme
+    val sliderColors = appSliderColors()
     Slider(
+        interactionSource = interactions,
         value = value.coerceIn(slider.range.start, slider.range.endInclusive),
-        onValueChange = { rawValue -> onValueChange(slider.snap(rawValue)) },
+        onValueChange = { onValueChange(slider.snap(it)) },
         onValueChangeFinished = onValueChangeFinished,
         valueRange = slider.range,
         enabled = enabled,
-        colors = SliderDefaults.colors(
-            thumbColor = MaterialTheme.colorScheme.primary,
-            activeTrackColor = MaterialTheme.colorScheme.primary,
-            inactiveTrackColor = AppTheme.controlTrack
-        ),
-        track = { sliderState ->
-            EqualizerSliderTrack(
-                valueFraction = sliderState.coercedValueAsFraction,
-                tickFractions = slider.tickFractions,
-                enabled = enabled
+        colors = sliderColors,
+        thumb = { SliderDefaults.Thumb(interactions, colors = sliderColors, enabled = enabled) },
+        track = { state ->
+            SliderDefaults.Track(
+                sliderState = state,
+                enabled = enabled,
+                colors = sliderColors,
+                drawStopIndicator = null,
+                modifier = Modifier.drawWithContent {
+                    drawContent()
+                    val position = state.coercedValueAsFraction
+                    val radius = dims.sliderTickSize.toPx() / 2
+                    val halfMark = dims.sliderNeutralTickHeight.toPx() / 2
+                    val inset = size.height / 2
+                    if (size.width <= size.height) return@drawWithContent
+                    // Крайние точки — внутри скруглений, около бегунка оставляем зазор.
+                    for (fraction in slider.tickFractions) {
+                        val offset = (fraction * size.width).coerceIn(inset, size.width - inset)
+                        if (abs(offset - position * size.width) <= inset + radius) continue
+                        val x = if (layoutDirection == LayoutDirection.Rtl) size.width - offset else offset
+                        val isNeutral = fraction == slider.neutralFraction && fraction > 0f
+                        val alpha = when {
+                            !enabled -> dims.disabledContentAlpha * dims.sliderTickAlpha
+                            isNeutral -> dims.sliderNeutralTickAlpha
+                            else -> dims.sliderTickAlpha
+                        }
+                        val color = when {
+                            !enabled -> colors.onSurfaceVariant
+                            fraction < position -> colors.onPrimary
+                            else -> colors.onSurfaceVariant
+                        }.copy(alpha = alpha)
+                        if (isNeutral) {
+                            drawLine(color, Offset(x, center.y - halfMark), Offset(x, center.y + halfMark),
+                                radius * 2, StrokeCap.Round)
+                        } else {
+                            drawCircle(color, radius, Offset(x, center.y))
+                        }
+                    }
+                }
             )
         },
-        modifier = modifier.semantics {
+        modifier = modifier.heightIn(min = dims.minTouchTarget).semantics {
             contentDescription = title
             stateDescription = stateText
         }
     )
 }
 
-/**
- * Дорожка слайдера с рисками: фон — [AppTheme.controlTrack], заполненная часть
- * и бегунок — акцент темы, риски — приглушённый текст `onSurfaceVariant`.
- * Material 3 измеряет дорожку между центрами бегунка, поэтому позиции рисок
- * в долях [tickFractions] совпадают с реальным ходом полосы без поправок.
- */
-@Composable
-private fun EqualizerSliderTrack(
-    valueFraction: Float,
-    tickFractions: List<Float>,
-    enabled: Boolean
-) {
-    val dimens = AppTheme.dimens
-    val activeColor = if (enabled) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    val tickColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(
-        alpha = dimens.sliderTickAlpha
-    )
-    val trackShape = RoundedCornerShape(dimens.radiusPill)
-
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(dimens.sliderTickAreaHeight),
-        contentAlignment = Alignment.CenterStart
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(dimens.sliderTrackHeight)
-                .clip(trackShape)
-                .background(AppTheme.controlTrack)
-        )
-        Box(
-            modifier = Modifier
-                .fillMaxWidth(valueFraction.coerceIn(0f, 1f))
-                .height(dimens.sliderTrackHeight)
-                .clip(trackShape)
-                .background(activeColor)
-        )
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val tickWidthPx = dimens.sliderTickWidth.toPx()
-            val tickHalfHeightPx = dimens.sliderTickHeight.toPx() / 2f
-            val centerY = size.height / 2f
-            val halfTick = tickWidthPx / 2f
-            tickFractions.forEach { fraction ->
-                val x = (size.width * fraction).coerceIn(halfTick, size.width - halfTick)
-                drawLine(
-                    color = tickColor,
-                    start = Offset(x, centerY - tickHalfHeightPx),
-                    end = Offset(x, centerY + tickHalfHeightPx),
-                    strokeWidth = tickWidthPx,
-                    cap = StrokeCap.Round
-                )
-            }
-        }
-    }
-}
-
-/**
- * Карточка одного регулятора: иконка, название, подсказка, текущее значение,
- * слайдер и компактный сброс. При выключенном эквалайзере все действия
- * недоступны, а значения остаются видимыми.
- */
 @Composable
 private fun EqualizerControlCard(
     icon: ImageVector,
     title: String,
-    hint: String,
     valueLabel: String,
     sliderValue: Float,
     slider: EqualizerSliderSpec,
     enabled: Boolean,
     onValueChange: (Float) -> Unit,
     onValueChangeFinished: () -> Unit,
-    onReset: () -> Unit,
-    resetContentDescription: String
+    onReset: () -> Unit
 ) {
     val dimens = AppTheme.dimens
-    val density = LocalDensity.current
-    val accent = if (enabled) {
+    val active = enabled && sliderValue != slider.neutral
+    val accent = if (active) {
         MaterialTheme.colorScheme.primary
     } else {
         MaterialTheme.colorScheme.onSurfaceVariant
     }
 
-    AppCard(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = accent,
-                modifier = Modifier.size(dimens.iconSizeMd)
-            )
-
-            Spacer(modifier = Modifier.width(dimens.spacingSm))
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Spacer(modifier = Modifier.height(dimens.spacingXs))
-                Text(
-                    text = hint,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+    AppCard(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = dimens.spacingMd, vertical = dimens.spacingSm)
+    ) {
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val stacked = maxWidth < dimens.equalizerHeaderMinWidth * LocalDensity.current.fontScale
+            val label: @Composable (Modifier) -> Unit = { modifier ->
+                Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+                    Icon(icon, null, tint = accent, modifier = Modifier.size(dimens.iconSizeMd))
+                    Spacer(Modifier.width(dimens.spacingSm))
+                    Text(title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                }
             }
-
-            Spacer(modifier = Modifier.width(dimens.spacingSm))
-
-            // Слот значения — ФИКСИРОВАННОЙ ширины: подпись меняет длину
-            // («0%» / «100%» / «+500%» / «x0,25»), но ширина колонки названия
-            // и подсказки не меняется, поэтому карточка не «прыгает» по
-            // высоте во время протяжки. Масштаб шрифта сверху ограничен,
-            // чтобы длинное значение не обрезалось при крупном системном шрифте.
-            Box(
-                modifier = Modifier.width(dimens.equalizerValueSlotWidth),
-                contentAlignment = Alignment.CenterEnd
-            ) {
-                CompositionLocalProvider(
-                    LocalDensity provides Density(
-                        density = density.density,
-                        fontScale = density.fontScale.coerceAtMost(
-                            dimens.equalizerValueMaxFontScale
-                        )
-                    )
+            Column {
+                if (stacked) label(Modifier.fillMaxWidth())
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = valueLabel,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = accent,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.End,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    if (!stacked) label(Modifier.weight(1f).padding(end = dimens.spacingSm))
+                    // Ширина значения постоянна, поэтому заголовок не меняет высоту при протяжке.
+                    EqualizerValue(valueLabel, enabled, Modifier.width(dimens.equalizerValueSlotWidth))
+                    Spacer(Modifier.width(dimens.spacingXs))
+                    EqualizerResetButton(active, stringResource(R.string.equalizer_reset_description, title), onReset)
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(dimens.spacingSm))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            EqualizerSlider(
-                value = sliderValue,
-                slider = slider,
-                enabled = enabled,
-                title = title,
-                stateText = valueLabel,
-                onValueChange = onValueChange,
-                onValueChangeFinished = onValueChangeFinished,
-                modifier = Modifier.weight(1f)
-            )
-
-            Spacer(modifier = Modifier.width(dimens.spacingXs))
-
-            // Сброс — иконка уже подключённого набора Material (та же, что у
-            // обновления каталога), без текста; область нажатия >= 48 dp.
-            IconButton(
-                onClick = onReset,
-                enabled = enabled,
-                colors = IconButtonDefaults.iconButtonColors(
-                    contentColor = MaterialTheme.colorScheme.primary,
-                    disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                ),
-                modifier = Modifier
-                    .size(dimens.minTouchTarget)
-                    .semantics { contentDescription = resetContentDescription }
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Refresh,
-                    contentDescription = null,
-                    modifier = Modifier.size(dimens.iconSizeMd)
-                )
-            }
-        }
+        EqualizerSlider(
+            value = sliderValue,
+            slider = slider,
+            enabled = enabled,
+            title = title,
+            stateText = valueLabel,
+            onValueChange = onValueChange,
+            onValueChangeFinished = onValueChangeFinished,
+            modifier = Modifier.fillMaxWidth()
+        )
     }
 }
 
-/**
- * Строка «максимальная системная громкость»: пока звук играет, контроллер
- * системной громкости поднимает уровень до максимума и после возвращает
- * прежний. Настройка доступна только при включённом эквалайзере.
- */
 @Composable
-private fun EqualizerSystemVolumeCard(
-    checked: Boolean,
-    enabled: Boolean,
-    onCheckedChange: (Boolean) -> Unit
-) {
+private fun EqualizerValue(label: String, enabled: Boolean, modifier: Modifier = Modifier) {
     val dimens = AppTheme.dimens
-    val switchDescription = stringResource(R.string.equalizer_system_volume_description)
-    val switchState = stringResource(
-        if (checked) R.string.equalizer_system_volume_state_on
-        else R.string.equalizer_system_volume_state_off
-    )
+    val density = LocalDensity.current
+    CompositionLocalProvider(
+        LocalDensity provides Density(
+            density.density,
+            density.fontScale.coerceAtMost(dimens.equalizerValueMaxFontScale)
+        )
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+            color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.End,
+            modifier = modifier
+        )
+    }
+}
 
-    AppCard(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.VolumeUp,
-                contentDescription = null,
-                tint = if (enabled) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                modifier = Modifier.size(dimens.iconSizeMd)
-            )
-
-            Spacer(modifier = Modifier.width(dimens.spacingSm))
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.equalizer_system_volume_title),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Spacer(modifier = Modifier.height(dimens.spacingXs))
-                Text(
-                    text = stringResource(R.string.equalizer_system_volume_hint),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
-            Spacer(modifier = Modifier.width(dimens.spacingMd))
-
-            Switch(
-                checked = checked,
-                onCheckedChange = onCheckedChange,
-                enabled = enabled,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
-                    checkedTrackColor = MaterialTheme.colorScheme.primary,
-                    uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                    uncheckedTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest
-                ),
-                modifier = Modifier.semantics {
-                    contentDescription = switchDescription
-                    stateDescription = switchState
-                }
-            )
-        }
+@Composable
+private fun EqualizerResetButton(enabled: Boolean, description: String, onReset: () -> Unit) {
+    val dimens = AppTheme.dimens
+    IconButton(
+        onClick = onReset,
+        enabled = enabled,
+        colors = IconButtonDefaults.iconButtonColors(
+            contentColor = MaterialTheme.colorScheme.primary,
+            disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant
+        ),
+        modifier = Modifier.size(dimens.minTouchTarget).semantics { contentDescription = description }
+    ) {
+        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(dimens.iconSizeMd))
     }
 }

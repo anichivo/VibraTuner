@@ -1,6 +1,7 @@
 package com.personal.vibratuner.audio.microsound
 
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 
 /**
@@ -65,9 +66,28 @@ data class MicrosoundWindow(
             return if (window.isValid) window else null
         }
 
-        private fun normalizeMinute(value: Int): Int {
+        internal fun normalizeMinute(value: Int): Int {
             val remainder = value % MINUTES_PER_DAY
             return if (remainder < 0) remainder + MINUTES_PER_DAY else remainder
+        }
+
+        /**
+         * Ближайший реальный момент [hour]:[minute] на дату [date] строго после [afterInstant].
+         * При осеннем переводе часов назад проверяет оба смещения (летнее и зимнее),
+         * поэтому не пропускает сутки во время повторяющегося часа.
+         */
+        internal fun nextWallTimeAfter(
+            date: LocalDate,
+            hour: Int,
+            minute: Int,
+            afterInstant: Instant,
+            zoneId: ZoneId
+        ): Instant? {
+            val earlier = date.atTime(hour, minute).atZone(zoneId)
+            if (earlier.toInstant().isAfter(afterInstant)) return earlier.toInstant()
+            val later = earlier.withLaterOffsetAtOverlap()
+            if (later.toInstant().isAfter(afterInstant)) return later.toInstant()
+            return null
         }
     }
 }
@@ -116,12 +136,27 @@ object MicrosoundWindowCalculator {
         if (isWithinWindow(candidateEpochMs, window, zoneId)) return candidateEpochMs
 
         val candidate = Instant.ofEpochMilli(candidateEpochMs).atZone(zoneId)
-        var windowStart = candidate.toLocalDate()
+        val candidateInstant = candidate.toInstant()
+        for (dayOffset in 0L..2L) {
+            val date = candidate.toLocalDate().plusDays(dayOffset)
+            val windowStart = MicrosoundWindow.nextWallTimeAfter(
+                date = date,
+                hour = window.startHour,
+                minute = window.startMinute,
+                afterInstant = candidateInstant,
+                zoneId = zoneId
+            ) ?: continue
+            val epochMs = windowStart.toEpochMilli()
+            // На весеннем переводе часов начало окна может сдвинуться за его конец —
+            // тогда переходим к следующему дню, где окно действительно существует.
+            if (isWithinWindow(epochMs, window, zoneId)) {
+                return epochMs
+            }
+        }
+        return candidate.toLocalDate().plusDays(1)
             .atTime(window.startHour, window.startMinute)
             .atZone(zoneId)
-        if (!windowStart.toInstant().isAfter(candidate.toInstant())) {
-            windowStart = windowStart.plusDays(1)
-        }
-        return windowStart.toInstant().toEpochMilli()
+            .toInstant()
+            .toEpochMilli()
     }
 }

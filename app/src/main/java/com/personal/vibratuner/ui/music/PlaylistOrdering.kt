@@ -10,7 +10,11 @@ import com.personal.vibratuner.data.local.db.PlaylistSummary
  */
 internal fun favoritesFirst(playlists: List<PlaylistSummary>): List<PlaylistSummary> =
     playlists.sortedWith(
-        compareByDescending { playlist ->
-            playlist.isSystem || playlist.id == PlaylistEntity.FAVORITES_PLAYLIST_ID
+        compareBy { playlist ->
+            when {
+                playlist.id == PlaylistEntity.GENERATED_PLAYLIST_ID -> 1
+                playlist.isSystem || playlist.id == PlaylistEntity.FAVORITES_PLAYLIST_ID -> 0
+                else -> 2
+            }
         }
     )

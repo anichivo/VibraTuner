@@ -1,9 +1,10 @@
 package com.personal.vibratuner.audio.coordinator
 
+import com.personal.vibratuner.data.local.db.TrackEntity
 import kotlin.random.Random
 
 /**
- * Выбор следующего трека для режима SHUFFLE (этап 3).
+ * Позиция в порядке воспроизведения и выбор следующего трека для SHUFFLE.
  *
  * Чистая функция без Android и без состояния: координатор владеет режимом,
  * а сервис передаёт сюда РАЗМЕР текущего источника и индекс играющего трека.
@@ -12,6 +13,14 @@ import kotlin.random.Random
  * который сервис реально проигрывает.
  */
 object TrackQueueSelector {
+
+    /** Индекс в порядке воспроизведения, в том числе после выбора трека вручную. */
+    fun positionInOrder(tracks: List<TrackEntity>, order: List<Int>, uri: String?): Int? {
+        if (uri == null) return null
+        val index = tracks.indexOfFirst { it.uri == uri }
+        if (index < 0) return null
+        return order.indexOf(index).takeIf { it >= 0 }
+    }
 
     /**
      * Случайный индекс в `0 until size`, отличный от [currentIndex]

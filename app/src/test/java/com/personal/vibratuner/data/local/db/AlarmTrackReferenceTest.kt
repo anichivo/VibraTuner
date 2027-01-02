@@ -15,13 +15,6 @@ class AlarmTrackReferenceTest {
     }
 
     @Test
-    fun clearingLibraryClearsAllTrackReferences() {
-        val sql = AlarmTrackReference.CLEAR_ALL_SQL
-        assertTrue(sql.startsWith("UPDATE alarms SET trackId = NULL"))
-        assertTrue(sql.contains("WHERE trackId IS NOT NULL"))
-    }
-
-    @Test
     fun resetReferenceMeansWholeLibrary() {
         // После сброса ссылки будильник снова играет всю библиотеку (trackId == null).
         val alarm = AlarmEntity(id = 3, hour = 6, minute = 30, trackId = 42L)

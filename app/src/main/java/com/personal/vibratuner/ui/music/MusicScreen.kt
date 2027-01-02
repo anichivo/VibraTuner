@@ -1,43 +1,50 @@
 package com.personal.vibratuner.ui.music
 
-import android.Manifest
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.defaultMinSize
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Smartphone
+import androidx.compose.material.icons.outlined.SmartDisplay
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.PrimaryTabRow
@@ -48,9 +55,11 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -60,45 +69,65 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.personal.vibratuner.R
 import com.personal.vibratuner.VibraTunerApplication
+import com.personal.vibratuner.audio.coordinator.PlaybackOrigin
 import com.personal.vibratuner.core.platform.PlatformCompat
+import com.personal.vibratuner.data.download.PlaylistDownloadKeys
 import com.personal.vibratuner.data.local.db.PlaylistEntity
 import com.personal.vibratuner.data.local.db.PlaylistSummary
 import com.personal.vibratuner.data.local.db.TrackEntity
 import com.personal.vibratuner.data.local.db.TrackSource
+import com.personal.vibratuner.data.youtube.PluginStatus
 import com.personal.vibratuner.theme.AppTheme
 import com.personal.vibratuner.theme.Transparent
+import com.personal.vibratuner.ui.components.AUDIO_DOCUMENT_MIME_TYPES
+import com.personal.vibratuner.ui.components.AppActionMenu
 import com.personal.vibratuner.ui.components.AppConfirmDialog
+import com.personal.vibratuner.ui.components.AppMenuItem
 import com.personal.vibratuner.ui.components.FavoriteToggleButton
+import com.personal.vibratuner.ui.components.TrackDownloadStatus
+import com.personal.vibratuner.ui.components.MusicPageHeader
 import com.personal.vibratuner.ui.components.TrackPlaybackIndicator
 import com.personal.vibratuner.ui.components.TrackRowAction
 import com.personal.vibratuner.ui.components.TrackRowContext
 import com.personal.vibratuner.ui.components.TrackRowMenu
-import com.personal.vibratuner.ui.components.TrackDownloadStatus
-import com.personal.vibratuner.ui.components.formatTrackDuration
+import com.personal.vibratuner.ui.components.collectDerivedStateWithLifecycle
+import com.personal.vibratuner.ui.components.formatTrackSubtitle
+import com.personal.vibratuner.ui.components.launchSafely
 import com.personal.vibratuner.ui.components.rememberDownloadedTrackUris
-import com.personal.vibratuner.ui.playlist.AuthorPlaylistsSection
+import com.personal.vibratuner.ui.components.rememberRelativeTimeNowMs
+import com.personal.vibratuner.ui.components.rememberSoundPreview
 import com.personal.vibratuner.ui.playlist.AuthorPlaylistsViewModel
 import com.personal.vibratuner.ui.playlist.PlaylistPickerHost
 import com.personal.vibratuner.ui.playlist.PlaylistPickerMode
 import com.personal.vibratuner.ui.playlist.PlaylistPickerRequest
 import com.personal.vibratuner.ui.playlist.PlaylistsViewModel
+import com.personal.vibratuner.ui.playlist.authorPlaylistsItems
+import com.personal.vibratuner.ui.playlist.displayTitle
 import com.personal.vibratuner.ui.playlist.toPlaylistInput
 import com.personal.vibratuner.ui.schedule.AlarmEditDialog
 import com.personal.vibratuner.ui.schedule.ScheduleViewModel
-import com.personal.vibratuner.ui.components.rememberSoundPreview
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 /**
- * Две вкладки: «Моя медиатека» (сетка плейлистов + треки) и «Каталог»
- * (плейлисты «От автора» из сети). Выбранная вкладка хранится в
+ * «Моя коллекция», «Каталог» и «Генератор». Выбранная вкладка хранится в
  * MainScreenLayout через rememberSaveable, поэтому переживает поворот
  * и переключение нижних вкладок.
  * Управление воспроизведением — в глобальном мини-плеере (MainScreenLayout);
@@ -106,10 +135,12 @@ import kotlinx.coroutines.launch
  */
 enum class MusicTab(val titleRes: Int) {
     LIBRARY(R.string.music_tab_library),
-    CATALOG(R.string.music_tab_catalog)
+    CATALOG(R.string.music_tab_catalog),
+    GENERATOR(R.string.music_tab_generator)
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+private const val TAB_SWITCH_ANIMATION_MS = 220
+
 @Composable
 fun MusicScreen(
     contentPadding: PaddingValues,
@@ -119,131 +150,289 @@ fun MusicScreen(
     selectedTab: MusicTab,
     onTabSelected: (MusicTab) -> Unit,
     modifier: Modifier = Modifier,
+    resetToLibraryToken: Int = 0,
     viewModel: MusicViewModel = viewModel(),
-    scheduleViewModel: ScheduleViewModel = viewModel(),
     playlistsViewModel: PlaylistsViewModel = viewModel(),
     authorViewModel: AuthorPlaylistsViewModel = viewModel()
 ) {
-    val context = LocalContext.current
     val dimens = AppTheme.dimens
-    val uiState by viewModel.uiState.collectAsState()
-    val favoriteUris = uiState.favoriteUris
     val scope = rememberCoroutineScope()
-    // Part 3, задача 1: «скачан» выводится из фактического файла (в Room такого
-    // поля нет); список пересчитывается по `fileGeneration` менеджера, поэтому
-    // после удаления из памяти меню строки сразу показывает «Скачать»/скрывает
-    // «Удалить из памяти».
-    val downloadedLibraryUris = rememberDownloadedTrackUris(
-        downloads = (context.applicationContext as VibraTunerApplication).trackDownloads,
-        urls = uiState.tracks.map { it.uri }
-    )
 
     // Открытие библиотеки «Звуки»: дочитываем новые файлы из сохранённой папки
-    // импорта в фоне (без дублей, существующие записи не трогаются). Повторные
-    // вызовы на старте/возврате в foreground схлопываются внутри синка.
+    // импорта в фоне (без дублей, существующие записи не трогаются).
+    // Stage 3: адреса иконок для копий каталога читаются из кеша манифеста
+    // (без сети), чтобы иконки были видны сразу после холодного старта.
     LaunchedEffect(Unit) {
         viewModel.onLibraryScreenOpened()
+        authorViewModel.loadCachedIconsIfNeeded()
     }
 
-    // Две страницы-подраздела: свайп синхронизирован с переключателем вкладок.
-    // ЕДИНСТВЕННЫЙ источник выбранной вкладки — pagerState: TabRow, Tab и все
-    // эффекты читают `currentPage`, поэтому индикатор двигается вместе со
-    // свайпом и не откатывается назад, а сохранённое `selectedTab` из
-    // MainScreenLayout задаёт только стартовую страницу (rememberSaveable).
-    // Состояния списков подняты сюда, поэтому прокрутка каждого подраздела
-    // переживает свайп и поворот экрана.
+    // Свайп синхронизирован с переключателем вкладок.
+    // ЕДИНСТВЕННЫЙ источник выбранной вкладки — pagerState: MusicTabBar читает
+    // `currentPage` изолированно, поэтому свайп не пересобирает все 3 страницы.
+    // Состояния списков подняты сюда, чтобы прокрутка переживала свайп и поворот.
     val pagerState = rememberPagerState(
         initialPage = selectedTab.ordinal,
         pageCount = { MusicTab.entries.size }
     )
-    val selectedTabIndex = pagerState.currentPage.coerceIn(0, MusicTab.entries.lastIndex)
-    val currentTab = MusicTab.entries[selectedTabIndex]
     val libraryListState = rememberLazyListState()
     val catalogListState = rememberLazyListState()
+    val generatorListState = rememberLazyListState()
+
+    var handledResetToken by rememberSaveable { mutableIntStateOf(resetToLibraryToken) }
+    LaunchedEffect(resetToLibraryToken) {
+        if (resetToLibraryToken != handledResetToken) {
+            handledResetToken = resetToLibraryToken
+            if (pagerState.currentPage != MusicTab.LIBRARY.ordinal) {
+                pagerState.animateScrollToPage(
+                    page = MusicTab.LIBRARY.ordinal,
+                    animationSpec = tween(TAB_SWITCH_ANIMATION_MS, easing = FastOutSlowInEasing)
+                )
+            }
+            if (libraryListState.firstVisibleItemIndex > 0 || libraryListState.firstVisibleItemScrollOffset > 0) {
+                libraryListState.animateScrollToItem(0)
+            }
+        }
+    }
+
+    val openGenerator by viewModel.openGenerator.collectAsStateWithLifecycle()
+    LaunchedEffect(openGenerator) {
+        if (openGenerator) {
+            pagerState.scrollToPage(MusicTab.GENERATOR.ordinal)
+            generatorListState.scrollToItem(0)
+            viewModel.generatorOpened()
+        }
+    }
+
+    val focusRequest by viewModel.focusActiveTrack.collectAsStateWithLifecycle()
+    LaunchedEffect(focusRequest?.requestId) {
+        val request = focusRequest ?: return@LaunchedEffect
+        when (request.origin) {
+            PlaybackOrigin.Generator -> {
+                if (pagerState.currentPage != MusicTab.GENERATOR.ordinal) {
+                    pagerState.animateScrollToPage(
+                        page = MusicTab.GENERATOR.ordinal,
+                        animationSpec = tween(TAB_SWITCH_ANIMATION_MS, easing = FastOutSlowInEasing)
+                    )
+                }
+                generatorListState.animateScrollToItem(0)
+                viewModel.consumeFocusActiveTrack(request.requestId)
+            }
+
+            PlaybackOrigin.Library -> {
+                if (pagerState.currentPage != MusicTab.LIBRARY.ordinal) {
+                    pagerState.animateScrollToPage(
+                        page = MusicTab.LIBRARY.ordinal,
+                        animationSpec = tween(TAB_SWITCH_ANIMATION_MS, easing = FastOutSlowInEasing)
+                    )
+                }
+                // Прокрутку и снятие фильтра выполняет LibraryTabPage.
+            }
+
+            is PlaybackOrigin.LocalPlaylist,
+            is PlaybackOrigin.AuthorPlaylist -> Unit
+        }
+    }
+
     val latestOnTabSelected by rememberUpdatedState(onTabSelected)
     LaunchedEffect(pagerState) {
-        snapshotFlow { pagerState.currentPage }.collect { page ->
-            latestOnTabSelected(MusicTab.entries[page])
-        }
+        snapshotFlow { pagerState.currentPage }
+            .distinctUntilChanged()
+            .collect { page ->
+                latestOnTabSelected(MusicTab.entries[page])
+            }
     }
 
-    val alarmCreatedMessage = stringResource(R.string.alarm_created_snackbar)
-    val playlists by playlistsViewModel.playlistList.collectAsState()
-    val favoritesTitle = stringResource(R.string.playlist_favorites_name)
-    // Сетка «Моей медиатеки»: «Любимое» всегда первым, остальные — в порядке
-    // репозитория. Ряды по две карточки собираются ниже в LazyColumn.
-    val orderedPlaylists = remember(playlists) { favoritesFirst(playlists) }
-    // Часть 3: состояние скачивания добавленных плейлистов (индикатор в сетке)
-    // и одноразовое событие удаления для Snackbar.
-    val downloadStates by playlistsViewModel.downloadStates.collectAsState()
-    val playlistDeleteEvent by playlistsViewModel.deleteEvent.collectAsState()
-    val alarmUsage by playlistsViewModel.alarmUsage.collectAsState()
+    // «От автора» (этап 4): одна загрузка при фактической остановке на вкладке
+    // «Каталог» (`settledPage`), чтобы пролёт мимо неё при переходе
+    // «Моя коллекция» -> «Генератор» не запускал сеть посреди анимации.
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.settledPage }
+            .distinctUntilChanged()
+            .collect { page ->
+                if (MusicTab.entries[page] == MusicTab.CATALOG) {
+                    authorViewModel.loadIfNeeded()
+                }
+            }
+    }
+
+    MusicScreenEventsHost(
+        viewModel = viewModel,
+        playlistsViewModel = playlistsViewModel,
+        authorViewModel = authorViewModel,
+        snackbarHostState = snackbarHostState
+    )
+
+    val layoutDirection = LocalLayoutDirection.current
+    val bottomPadding = contentPadding.calculateBottomPadding()
+    val pageContentPadding = remember(bottomPadding, dimens.spacingMd) {
+        PaddingValues(
+            start = dimens.spacingMd,
+            end = dimens.spacingMd,
+            bottom = bottomPadding
+        )
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(
+                start = contentPadding.calculateStartPadding(layoutDirection),
+                top = contentPadding.calculateTopPadding(),
+                end = contentPadding.calculateEndPadding(layoutDirection)
+            )
+    ) {
+        val shortWindow = with(LocalDensity.current) {
+            LocalWindowInfo.current.containerSize.height.toDp() < dimens.compactHeightBreakpoint
+        }
+        if (!shortWindow) {
+            Spacer(modifier = Modifier.height(dimens.spacingSm))
+            Text(
+                text = stringResource(R.string.app_name),
+                style = MaterialTheme.typography.headlineLarge,
+                color = MaterialTheme.colorScheme.onBackground,
+                modifier = Modifier.padding(horizontal = dimens.spacingMd)
+            )
+            Spacer(modifier = Modifier.height(dimens.spacingMd))
+
+        }
+        MusicTabBar(
+            pagerState = pagerState,
+            modifier = Modifier.padding(horizontal = dimens.spacingMd),
+            onTabClick = { tab ->
+                scope.launch {
+                    pagerState.animateScrollToPage(
+                        page = tab.ordinal,
+                        animationSpec = tween(TAB_SWITCH_ANIMATION_MS, easing = FastOutSlowInEasing)
+                    )
+                }
+            }
+        )
+        if (!shortWindow) Spacer(modifier = Modifier.height(dimens.spacingXs))
+
+        // Свайп между подразделами. Pager занимает всю ширину экрана, а
+        // боковые поля лежат внутри каждой страницы: при перелистывании элементы
+        // не обрезаются за 16 dp от края экрана и не прилипают друг к другу.
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .clipToBounds()
+        ) { page ->
+            when (MusicTab.entries[page]) {
+                MusicTab.LIBRARY -> LibraryTabPage(
+                    listState = libraryListState,
+                    pagerState = pagerState,
+                    contentPadding = pageContentPadding,
+                    snackbarHostState = snackbarHostState,
+                    onOpenPlaylist = onOpenPlaylist,
+                    viewModel = viewModel,
+                    playlistsViewModel = playlistsViewModel,
+                    authorViewModel = authorViewModel
+                )
+
+                MusicTab.CATALOG -> CatalogTabPage(
+                    listState = catalogListState,
+                    contentPadding = pageContentPadding,
+                    onOpenAuthorPlaylist = onOpenAuthorPlaylist,
+                    authorViewModel = authorViewModel
+                )
+
+                MusicTab.GENERATOR -> GeneratorPage(
+                    listState = generatorListState,
+                    pagerState = pagerState,
+                    contentPadding = pageContentPadding,
+                    viewModel = viewModel
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Изолированный переключатель вкладок: только он читает `pagerState.currentPage`
+ * во время свайпа, поэтому страницы pager не рекомпонуются при перелистывании.
+ */
+@Composable
+private fun MusicTabBar(
+    pagerState: PagerState,
+    onTabClick: (MusicTab) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val dimens = AppTheme.dimens
+    val selectedTabIndex = pagerState.currentPage.coerceIn(0, MusicTab.entries.lastIndex)
+    val currentTab = MusicTab.entries[selectedTabIndex]
+
+    PrimaryTabRow(
+        selectedTabIndex = selectedTabIndex,
+        modifier = modifier,
+        containerColor = Transparent,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        indicator = {
+            Box(
+                modifier = Modifier
+                    .tabIndicatorOffset(
+                        selectedTabIndex = selectedTabIndex,
+                        matchContentSize = true
+                    )
+                    .fillMaxWidth()
+                    .height(dimens.tabIndicatorHeight)
+                    .background(
+                        color = MaterialTheme.colorScheme.primary,
+                        shape = RoundedCornerShape(dimens.radiusPill)
+                    )
+            )
+        }
+    ) {
+        MusicTab.entries.forEach { tab ->
+            Tab(
+                selected = tab == currentTab,
+                onClick = { onTabClick(tab) },
+                modifier = Modifier.heightIn(min = dimens.minTouchTarget),
+                content = {
+                    val density = LocalDensity.current
+                    val scale = density.fontScale.coerceAtMost(dimens.navLabelMaxFontScale)
+                    CompositionLocalProvider(LocalDensity provides Density(density.density, scale)) {
+                        Text(
+                            text = stringResource(tab.titleRes),
+                            modifier = Modifier.padding(vertical = dimens.spacingXs),
+                            textAlign = TextAlign.Center,
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                    }
+                },
+                selectedContentColor = MaterialTheme.colorScheme.primary,
+                unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+/**
+ * Изолированные одноразовые события экрана «Звуки» (Snackbar импорта, удаления
+ * плейлиста, добавления из каталога, запрос разрешения POST_NOTIFICATIONS):
+ * вынесены из тела `MusicScreen`, чтобы их подписки не пересобирали pager.
+ */
+@Composable
+private fun MusicScreenEventsHost(
+    viewModel: MusicViewModel,
+    playlistsViewModel: PlaylistsViewModel,
+    authorViewModel: AuthorPlaylistsViewModel,
+    snackbarHostState: SnackbarHostState
+) {
+    val context = LocalContext.current
+    val importAndNotif by viewModel.uiState.collectDerivedStateWithLifecycle {
+        it.lastImportResult to it.notificationPermissionPromptShown
+    }
+    val playlistDeleteEvent by playlistsViewModel.deleteEvent.collectAsStateWithLifecycle()
+    val authorCopyEvent by authorViewModel.copyEvent.collectAsStateWithLifecycle()
+    val welcomeShown by viewModel.welcomeShown.collectAsStateWithLifecycle()
+    val termsAccepted by viewModel.termsAccepted.collectAsStateWithLifecycle()
+
     val playlistDeletedMessage = stringResource(R.string.playlist_deleted_snackbar)
-    // Плейлист, выбранный долгим нажатием, ждёт подтверждения удаления.
-    var playlistDeleteTarget by remember { mutableStateOf<PlaylistSummary?>(null) }
-    // Меню «⋮» и нижний лист выбора плейлиста — ОДИН лист на экран.
-    var pickerRequest by remember { mutableStateOf<PlaylistPickerRequest?>(null) }
-    var deleteTarget by remember { mutableStateOf<TrackEntity?>(null) }
-    // Меню кнопки «+ Добавить» в строке «Треки»: «Выбрать файлы» |
-    // «Выбрать папку целиком». Ключ по вкладке закрывает меню при переключении
-    // и не открывает его заново.
-    var showAddAudioMenu by remember(currentTab) { mutableStateOf(false) }
-
-    // Stage 3: фильтр списка «Треки». Выбранный фильтр переживает поворот и
-    // рекомпозицию (rememberSaveable), по умолчанию — «Все». Подсказка фильтра
-    // «Скачанные» показывается ТОЛЬКО при первом открытии за всё время: флаг
-    // «видел» хранится в существующем DataStore, а локальное состояние держит
-    // текст на экране до ухода с фильтра (запись флага не прячет его в тот же кадр).
-    var selectedTrackFilter by rememberSaveable { mutableStateOf(LibraryTrackFilter.ALL) }
-    var showDownloadedFilterHint by remember { mutableStateOf(false) }
-    var downloadedFilterHintRequested by remember { mutableStateOf(false) }
-    val filteredTracks = remember(uiState.tracks, selectedTrackFilter) {
-        filterLibraryTracks(uiState.tracks, selectedTrackFilter)
-    }
-    val downloadedFilterHintShown = uiState.downloadedFilterHintShown
-    LaunchedEffect(selectedTrackFilter, downloadedFilterHintShown) {
-        if (selectedTrackFilter != LibraryTrackFilter.DOWNLOADED) {
-            showDownloadedFilterHint = false
-            downloadedFilterHintRequested = false
-            return@LaunchedEffect
-        }
-        // Флаг ещё читается из DataStore — ждём значения, чтобы не показать
-        // подсказку повторно тому, кто её уже видел.
-        if (downloadedFilterHintRequested || downloadedFilterHintShown == null) {
-            return@LaunchedEffect
-        }
-        downloadedFilterHintRequested = true
-        if (!downloadedFilterHintShown) {
-            showDownloadedFilterHint = true
-            viewModel.onDownloadedFilterHintShown()
-        }
-    }
-
-    // «От автора» (этап 4): одна загрузка при первом открытии вкладки в сессии,
-    // дальше — только кнопкой «обновить». Автоповторов нет.
-    val authorState by authorViewModel.state.collectAsState()
-    val authorAddedIds by authorViewModel.addedPlaylistIds.collectAsState()
-    val authorCopyEvent by authorViewModel.copyEvent.collectAsState()
-    // Stage 3: иконки каталога. `catalogIconUrls` — catalogId -> https-адрес PNG
-    // из манифеста, `catalogIconFiles` — уже скачанные файлы из кеша Stage 2;
-    // обе Flow перерисовывают карточки, когда иконка догрузилась.
-    val catalogIconUrls by authorViewModel.catalogIconUrls.collectAsState()
-    val catalogIconFiles by authorViewModel.iconFiles.collectAsState()
     val authorCopiedSnackbarFormat = stringResource(R.string.author_copied_snackbar)
     val authorCopyFailedMessage = stringResource(R.string.author_copy_failed_snackbar)
-
-    // Stage 3: адреса иконок для копий каталога читаются из кеша манифеста
-    // (без сети), поэтому уже скачанные иконки видны сразу после холодного
-    // старта и в офлайне. Сеть не трогается — обновление только по кнопке.
-    LaunchedEffect(Unit) {
-        authorViewModel.loadCachedIconsIfNeeded()
-    }
-
-    LaunchedEffect(currentTab) {
-        if (currentTab == MusicTab.CATALOG) {
-            authorViewModel.loadIfNeeded()
-        }
-    }
 
     LaunchedEffect(authorCopyEvent?.eventId) {
         val event = authorCopyEvent ?: return@LaunchedEffect
@@ -261,10 +450,8 @@ fun MusicScreen(
         }
     }
 
-    // Удаление плейлиста (часть 3): короткое сообщение. Сами данные уже удалены
-    // во ViewModel, воспроизведение остановлено сервисом при необходимости.
     LaunchedEffect(playlistDeleteEvent?.eventId) {
-        val event = playlistDeleteEvent ?: return@LaunchedEffect
+        if (playlistDeleteEvent == null) return@LaunchedEffect
         try {
             snackbarHostState.showSnackbar(
                 message = playlistDeletedMessage,
@@ -275,24 +462,27 @@ fun MusicScreen(
         }
     }
 
-    // Долгое нажатие на трек открывает тот же редактор будильника, что и «Расписание»
-    var showAlarmEditor by remember { mutableStateOf(false) }
-    var alarmEditorTrackId by remember { mutableStateOf<Long?>(null) }
-
-    // SAF Лаунчеры для выбора файлов и папки
-    val filePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris ->
-        if (uris.isNotEmpty()) {
-            viewModel.onAddFiles(uris)
+    val importResult = importAndNotif.first
+    val snackbarMessage = importResult?.let { result ->
+        val addedText = pluralStringResource(R.plurals.import_added_plural, result.added, result.added)
+        if (result.skipped > 0) {
+            val skippedText =
+                pluralStringResource(R.plurals.import_skipped_plural, result.skipped, result.skipped)
+            stringResource(R.string.import_result_format, addedText, skippedText)
+        } else {
+            addedText
         }
     }
-
-    val folderPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocumentTree()
-    ) { treeUri ->
-        if (treeUri != null) {
-            viewModel.onAddFolder(treeUri)
+    LaunchedEffect(importResult?.eventId) {
+        if (snackbarMessage != null) {
+            try {
+                snackbarHostState.showSnackbar(
+                    message = snackbarMessage,
+                    duration = SnackbarDuration.Short
+                )
+            } finally {
+                viewModel.consumeImportResult()
+            }
         }
     }
 
@@ -314,17 +504,11 @@ fun MusicScreen(
         viewModel.onNotificationPermissionPromptHandled()
     }
 
-    val notificationPromptShown = uiState.notificationPermissionPromptShown
-    // Диалоги первого запуска показываются РАНЬШЕ запроса разрешения: пока не
-    // закрыто приветствие и не приняты правила, диалог разрешения не открывается,
-    // поэтому стартовые окна никогда не появляются одновременно.
-    val welcomeShown by viewModel.welcomeShown.collectAsState()
-    val termsAccepted by viewModel.termsAccepted.collectAsState()
+    val notificationPromptShown = importAndNotif.second
     LaunchedEffect(notificationPromptShown, welcomeShown, termsAccepted) {
         if (welcomeShown == true &&
             termsAccepted == true &&
             notificationPromptShown == false &&
-            PlatformCompat.canRequestNotificationPermission() &&
             !PlatformCompat.hasNotificationPermission(context)
         ) {
             showNotificationPermissionRationale = true
@@ -350,7 +534,9 @@ fun MusicScreen(
                 TextButton(
                     onClick = {
                         dismissNotificationPermissionPrompt()
-                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        PlatformCompat.notificationPermission()?.let {
+                            notificationPermissionLauncher.launchSafely(it, "MusicScreen")
+                        }
                     }
                 ) {
                     Text(
@@ -370,475 +556,431 @@ fun MusicScreen(
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
         )
     }
+}
 
-    // Итог импорта: «Пропущено …» упоминается ТОЛЬКО если реально что-то
-    // пропущено; при нуле пропусков — только «Добавлено N» (без «пропущено 0»).
-    val importResult = uiState.lastImportResult
-    val snackbarMessage = importResult?.let { result ->
-        val addedText = pluralStringResource(R.plurals.import_added_plural, result.added, result.added)
-        if (result.skipped > 0) {
-            val skippedText =
-                pluralStringResource(R.plurals.import_skipped_plural, result.skipped, result.skipped)
-            stringResource(R.string.import_result_format, addedText, skippedText)
-        } else {
-            addedText
+@Composable
+private fun LibraryTabPage(
+    listState: LazyListState,
+    pagerState: PagerState,
+    contentPadding: PaddingValues,
+    snackbarHostState: SnackbarHostState,
+    onOpenPlaylist: (Long) -> Unit,
+    viewModel: MusicViewModel,
+    playlistsViewModel: PlaylistsViewModel,
+    authorViewModel: AuthorPlaylistsViewModel
+) {
+    val context = LocalContext.current
+    val dimens = AppTheme.dimens
+    val scope = rememberCoroutineScope()
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val favoriteUris = uiState.favoriteUris
+    val playlists by playlistsViewModel.playlistList.collectAsStateWithLifecycle()
+    val downloadStates by playlistsViewModel.downloadStates.collectAsStateWithLifecycle()
+    val catalogIconUrls by authorViewModel.catalogIconUrls.collectAsStateWithLifecycle()
+    val catalogIconFiles by authorViewModel.iconFiles.collectAsStateWithLifecycle()
+
+    val isLibraryVisible by remember(pagerState) {
+        derivedStateOf { pagerState.currentPage == MusicTab.LIBRARY.ordinal }
+    }
+
+    // Локальные content:// и синтетические URI никогда не бывают файлами каталога:
+    // фильтруем до https://, чтобы не запускать фоновые проверки на локальной медиатеке.
+    val libraryTrackUris = remember(uiState.tracks) {
+        uiState.tracks.mapNotNull { track -> track.uri.takeIf(PlaylistDownloadKeys::isDownloadable) }
+    }
+    val downloadedLibraryUris = rememberDownloadedTrackUris(
+        downloads = (context.applicationContext as VibraTunerApplication).trackDownloads,
+        urls = libraryTrackUris
+    )
+
+    val orderedPlaylists = remember(playlists) { favoritesFirst(playlists) }
+    val playlistRows = remember(orderedPlaylists) { orderedPlaylists.chunked(2) }
+    val alarmCreatedMessage = stringResource(R.string.alarm_created_snackbar)
+
+    var playlistDeleteTarget by remember { mutableStateOf<PlaylistSummary?>(null) }
+    var pickerRequest by remember { mutableStateOf<PlaylistPickerRequest?>(null) }
+    var deleteTarget by remember { mutableStateOf<TrackEntity?>(null) }
+    var showAddAudioMenu by remember { mutableStateOf(false) }
+    val pluginSetting by viewModel.youtubeEnabled.collectAsStateWithLifecycle()
+    val pluginStatus by viewModel.youtubePlugin.collectAsStateWithLifecycle()
+    val youtubeEnabled = pluginSetting == true
+    val youtubeInstallMessage = stringResource(R.string.youtube_plugin_required_install)
+    val youtubeEnableMessage = stringResource(R.string.youtube_plugin_required_enable)
+    var showYouTube by rememberSaveable { mutableStateOf(false) }
+    val showYouTubeFilter = youtubeEnabled || remember(uiState.tracks) {
+        uiState.tracks.any(LibraryTrackFilter.YOUTUBE::matches)
+    }
+    if (showYouTube && youtubeEnabled) {
+        YouTubeDialog(viewModel.youtube) { showYouTube = false }
+    }
+    var showAlarmEditor by remember { mutableStateOf(false) }
+    var alarmEditorTrackId by remember { mutableStateOf<Long?>(null) }
+
+    LaunchedEffect(isLibraryVisible) {
+        if (!isLibraryVisible) showAddAudioMenu = false
+    }
+
+    var selectedTrackFilter by rememberSaveable { mutableStateOf(LibraryTrackFilter.ALL) }
+    LaunchedEffect(showYouTubeFilter, uiState.tracksLoaded, pluginSetting) {
+        if (pluginSetting == false && uiState.tracksLoaded && !showYouTubeFilter &&
+            selectedTrackFilter == LibraryTrackFilter.YOUTUBE
+        ) {
+            selectedTrackFilter = LibraryTrackFilter.ALL
+        }
+    }
+    // Короткая выдача не должна заставлять LazyColumn откатываться к началу.
+    // Резервируем место до первого измерения, затем оставляем только недостающую высоту.
+    var filterSpacePx by rememberSaveable { mutableIntStateOf(0) }
+    var showDownloadedFilterHint by remember { mutableStateOf(false) }
+    var downloadedFilterHintRequested by remember { mutableStateOf(false) }
+    val filteredTracks = remember(uiState.tracks, selectedTrackFilter) {
+        filterLibraryTracks(uiState.tracks, selectedTrackFilter)
+    }
+    val hasGeneratedTracks = remember(filteredTracks) {
+        filteredTracks.any { it.source == TrackSource.GENERATED.value }
+    }
+    val nowMs = rememberRelativeTimeNowMs(enabled = isLibraryVisible && hasGeneratedTracks)
+    val downloadedFilterHintShown = uiState.downloadedFilterHintShown
+    LaunchedEffect(selectedTrackFilter, downloadedFilterHintShown) {
+        if (selectedTrackFilter != LibraryTrackFilter.DOWNLOADED) {
+            showDownloadedFilterHint = false
+            downloadedFilterHintRequested = false
+            return@LaunchedEffect
+        }
+        if (downloadedFilterHintRequested || downloadedFilterHintShown == null) {
+            return@LaunchedEffect
+        }
+        downloadedFilterHintRequested = true
+        if (!downloadedFilterHintShown) {
+            showDownloadedFilterHint = true
+            viewModel.onDownloadedFilterHintShown()
         }
     }
 
-    LaunchedEffect(importResult?.eventId) {
-        if (snackbarMessage != null) {
-            try {
-                snackbarHostState.showSnackbar(
-                    message = snackbarMessage,
-                    duration = SnackbarDuration.Short
-                )
-            } finally {
-                // Consume even when navigation cancels the suspended snackbar,
-                // so the old import result is never replayed as a new event.
-                viewModel.consumeImportResult()
-            }
-        }
-    }
-
-    // Тап по телу мини-плеера: одноразовое событие — плавно прокрутить
-    // открытый список «Моей медиатеки» к играющему треку. На вкладке «Каталог»
-    // списка треков нет, поэтому событие игнорируется.
+    // Тап по названию в мини-плеере для библиотечного трека: если активный фильтр
+    // скрывает трек, переключаем на «Все», затем прокручиваем список к треку.
+    // Запрос снимаем ПОСЛЕ завершения прокрутки, чтобы не отменить анимацию.
+    val focusRequest by viewModel.focusActiveTrack.collectAsStateWithLifecycle()
+    val matchingFocus = focusRequest?.takeIf { it.origin == PlaybackOrigin.Library }
     val latestTracksState by rememberUpdatedState(uiState)
     val latestPlaylists by rememberUpdatedState(playlists)
-    val latestSelectedTab by rememberUpdatedState(currentTab)
-    val latestTrackFilter by rememberUpdatedState(selectedTrackFilter)
     val latestDownloadedHintVisible by rememberUpdatedState(showDownloadedFilterHint)
-    var scrollToTrackRequest by remember { mutableStateOf(0L) }
-    LaunchedEffect(viewModel) {
-        viewModel.scrollToActiveTrack.collect { scrollToTrackRequest++ }
-    }
-    LaunchedEffect(scrollToTrackRequest) {
-        if (scrollToTrackRequest == 0L) return@LaunchedEffect
-        if (latestSelectedTab != MusicTab.LIBRARY) return@LaunchedEffect
-        val activeUri = latestTracksState.currentTrack?.uri ?: return@LaunchedEffect
-        // Текущий фильтр — часть списка: если трек им скрыт, прокручивать нечего.
-        val visibleTracks = filterLibraryTracks(latestTracksState.tracks, latestTrackFilter)
-        val trackIndex = visibleTracks.indexOfFirst { it.uri == activeUri }
-        if (trackIndex < 0) return@LaunchedEffect
-        libraryListState.animateScrollToItem(
-            libraryTracksStartIndex(
-                uiState = latestTracksState,
-                playlistCount = latestPlaylists.size,
-                filter = latestTrackFilter,
-                visibleTrackCount = visibleTracks.size,
-                downloadedHintVisible = latestDownloadedHintVisible
-            ) + trackIndex
-        )
+    LaunchedEffect(matchingFocus?.requestId, isLibraryVisible, selectedTrackFilter) {
+        val request = matchingFocus ?: return@LaunchedEffect
+        if (!isLibraryVisible) return@LaunchedEffect
+        val targetUri = request.trackUri
+        val visibleTracks = filterLibraryTracks(latestTracksState.tracks, selectedTrackFilter)
+        val trackIndex = visibleTracks.indexOfFirst { it.uri == targetUri }
+        if (trackIndex < 0 &&
+            selectedTrackFilter != LibraryTrackFilter.ALL &&
+            latestTracksState.tracks.any { it.uri == targetUri }
+        ) {
+            filterSpacePx = 0
+            selectedTrackFilter = LibraryTrackFilter.ALL
+            return@LaunchedEffect
+        }
+        try {
+            if (trackIndex >= 0) {
+                listState.animateScrollToItem(
+                    libraryTracksStartIndex(
+                        uiState = latestTracksState,
+                        playlistCount = latestPlaylists.size,
+                        filter = selectedTrackFilter,
+                        visibleTrackCount = visibleTracks.size,
+                        downloadedHintVisible = latestDownloadedHintVisible
+                    ) + trackIndex
+                )
+            }
+        } finally {
+            viewModel.consumeFocusActiveTrack(request.requestId)
+        }
     }
 
-    Column(
-        modifier = modifier
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.onAddFiles(uris)
+        }
+    }
+
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            viewModel.onAddFolder(treeUri)
+        }
+    }
+
+    LazyColumn(
+        state = listState,
+        modifier = Modifier
             .fillMaxSize()
-            .padding(top = contentPadding.calculateTopPadding())
-            .padding(horizontal = dimens.spacingMd)
+            .clipToBounds()
+            .background(MaterialTheme.colorScheme.background),
+        contentPadding = contentPadding,
+        verticalArrangement = Arrangement.spacedBy(dimens.spacingSm)
     ) {
-        Spacer(modifier = Modifier.height(dimens.spacingSm))
-        Text(
-            text = stringResource(R.string.app_name),
-            style = MaterialTheme.typography.headlineLarge,
-            color = MaterialTheme.colorScheme.onBackground
-        )
-        Spacer(modifier = Modifier.height(dimens.spacingMd))
+        item(key = "library_playlists_title", contentType = "section_title") {
+            MusicPageHeader(R.string.library_playlists_title)
+        }
 
-        // Переключатель вкладок: «Моя медиатека» | «Каталог». Контейнер
-        // прозрачный (без квадратной плашки), выбранная вкладка отмечена
-        // скруглённым индикатором в стиле Material 3.
-        PrimaryTabRow(
-            selectedTabIndex = selectedTabIndex,
-            containerColor = Transparent,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            indicator = {
-                // Индикатор встроен в scope PrimaryTabRow (Material 3 1.4):
-                // ширина — по содержимому вкладки, позиция анимируется самим
-                // компонентом. selectedTabIndex производен от pagerState,
-                // поэтому индикатор не отстаёт от свайпа. Скругление и высота —
-                // только из темы.
+        items(
+            items = playlistRows,
+            key = { row -> row.joinToString("_") { it.id.toString() } },
+            contentType = { "playlist_row" }
+        ) { row ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Max),
+                horizontalArrangement = Arrangement.spacedBy(dimens.spacingSm)
+            ) {
+                row.forEach { playlist ->
+                    val isSystem = playlist.isSystem ||
+                        playlist.id == PlaylistEntity.FAVORITES_PLAYLIST_ID
+                    val catalogIconUrl = playlist.catalogId?.let(catalogIconUrls::get)
+                    PlaylistGridCard(
+                        title = playlist.displayTitle(),
+                        isFavorites = playlist.id == PlaylistEntity.FAVORITES_PLAYLIST_ID,
+                        isGenerated = playlist.id == PlaylistEntity.GENERATED_PLAYLIST_ID,
+                        isCatalogCopy = !isSystem && playlist.catalogId != null,
+                        catalogIconFile = catalogIconUrl?.let(catalogIconFiles::get),
+                        downloadState = if (isSystem) null else downloadStates[playlist.id],
+                        onClick = { onOpenPlaylist(playlist.id) },
+                        onDelete = if (isSystem) null else ({ playlistDeleteTarget = playlist }),
+                        onRetryDownload = if (isSystem) null else ({ playlistsViewModel.retryDownload(playlist.id) }),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                }
+                if (row.size == 1) {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+        }
+
+        item(key = "library_tracks_header", contentType = "tracks_header") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = dimens.minTouchTarget),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = stringResource(R.string.library_tracks_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+                Box {
+                    TextButton(
+                        onClick = { showAddAudioMenu = true },
+                        modifier = Modifier.defaultMinSize(
+                            minHeight = dimens.minTouchTarget
+                        )
+                    ) {
+                        Text(
+                            text = stringResource(R.string.library_files_add),
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                    if (showAddAudioMenu) {
+                        AppActionMenu(
+                            onDismiss = { showAddAudioMenu = false },
+                            items = listOf(
+                                AppMenuItem(
+                                    label = stringResource(R.string.btn_choose_files),
+                                    onClick = {
+                                        filePickerLauncher.launchSafely(AUDIO_DOCUMENT_MIME_TYPES, "MusicScreen")
+                                    }
+                                ),
+                                AppMenuItem(
+                                    label = stringResource(R.string.btn_choose_folder),
+                                    onClick = { folderPickerLauncher.launchSafely(null, "MusicScreen") }
+                                ),
+                                AppMenuItem(
+                                    label = stringResource(R.string.youtube_add),
+                                    trailingIcon = if (youtubeEnabled) null else Icons.Default.Lock,
+                                    onClick = {
+                                        if (youtubeEnabled) {
+                                            val manager = viewModel.youtube
+                                            if (!manager.task.value.busy) manager.cancel()
+                                            showYouTube = true
+                                        } else {
+                                            val message = if (pluginStatus == PluginStatus.AVAILABLE) {
+                                                youtubeEnableMessage
+                                            } else {
+                                                youtubeInstallMessage
+                                            }
+                                            scope.launch {
+                                                snackbarHostState.showSnackbar(
+                                                    message = message,
+                                                    duration = SnackbarDuration.Short
+                                                )
+                                            }
+                                        }
+                                    }
+                                )
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        item(key = "library_track_filters", contentType = "track_filters") {
+            // Сохраняем высоту списка под диалогом, пока появляется его окно.
+            if (youtubeEnabled) {
+                YouTubeStatus(viewModel.youtube) { showYouTube = true }
+            }
+            val visibleFilters = remember(showYouTubeFilter) {
+                LibraryTrackFilter.entries.filter {
+                    it != LibraryTrackFilter.YOUTUBE || showYouTubeFilter
+                }
+            }
+            LibraryFilterRow(
+                filters = visibleFilters,
+                selectedFilter = selectedTrackFilter,
+                onSelectFilter = { filter ->
+                    if (filter != selectedTrackFilter) {
+                        filterSpacePx = if (listState.canScrollBackward) {
+                            listState.layoutInfo.viewportSize.height
+                        } else {
+                            0
+                        }
+                        selectedTrackFilter = filter
+                    }
+                }
+            )
+        }
+
+        if (selectedTrackFilter == LibraryTrackFilter.DOWNLOADED && showDownloadedFilterHint) {
+            item(key = "library_downloaded_filter_hint", contentType = "hint") {
+                Text(
+                    text = stringResource(R.string.library_filter_downloaded_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        if (uiState.isLoading) {
+            item(key = "library_loading", contentType = "loading") {
                 Box(
                     modifier = Modifier
-                        .tabIndicatorOffset(
-                            selectedTabIndex = selectedTabIndex,
-                            matchContentSize = true
-                        )
                         .fillMaxWidth()
-                        .height(dimens.tabIndicatorHeight)
-                        .background(
-                            color = MaterialTheme.colorScheme.primary,
-                            shape = RoundedCornerShape(dimens.radiusPill)
-                        )
-                )
+                        .padding(dimens.spacingMd),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(dimens.iconSizeLg)
+                    )
+                }
             }
-        ) {
-            MusicTab.entries.forEach { tab ->
-                Tab(
-                    selected = tab == currentTab,
-                    onClick = {
-                        // Тап только анимирует pager: выбранная вкладка и
-                        // индикатор остаются производными от pagerState.
-                        scope.launch { pagerState.animateScrollToPage(tab.ordinal) }
-                    },
-                    text = {
-                        Text(
-                            text = stringResource(tab.titleRes),
-                            style = MaterialTheme.typography.titleSmall
-                        )
-                    },
-                    selectedContentColor = MaterialTheme.colorScheme.primary,
-                    unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant
+        }
+
+        if (filteredTracks.isNotEmpty() && uiState.showLongPressHint) {
+            item(key = "library_long_press_hint", contentType = "hint") {
+                Text(
+                    text = stringResource(R.string.music_long_press_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(dimens.spacingSm))
+            }
+        }
+
+        items(
+            items = filteredTracks,
+            key = { it.id },
+            contentType = { "track_row" }
+        ) { track ->
+            val isActive = uiState.currentTrack?.uri == track.uri
+            TrackItemRow(
+                track = track,
+                nowMs = nowMs,
+                isActive = isActive,
+                isPlaying = isActive && uiState.isPlaying && isLibraryVisible,
+                isFavorite = track.uri in favoriteUris,
+                source = if (selectedTrackFilter == LibraryTrackFilter.ALL) {
+                    TrackSource.fromValue(track.source)
+                } else {
+                    null
+                },
+                onClick = { viewModel.onTrackRowClick(track) },
+                onLongClick = {
+                    viewModel.onLongPressHintUsed()
+                    alarmEditorTrackId = track.id
+                    showAlarmEditor = true
+                },
+                onFavoriteClick = { viewModel.onFavoriteToggle(track) },
+                downloadStatus = if (track.uri in downloadedLibraryUris) {
+                    TrackDownloadStatus.Downloaded
+                } else {
+                    TrackDownloadStatus.Unavailable
+                },
+                onMenuAction = { action ->
+                    when (action) {
+                        TrackRowAction.EDIT_GENERATED -> viewModel.editGeneratedTrack(track.uri)
+                        TrackRowAction.ADD_TO_PLAYLIST -> {
+                            pickerRequest = PlaylistPickerRequest(
+                                mode = PlaylistPickerMode.ADD,
+                                track = track.toPlaylistInput()
+                            )
+                        }
+
+                        TrackRowAction.DELETE_TRACK -> deleteTarget = track
+
+                        TrackRowAction.DELETE_DOWNLOADED ->
+                            viewModel.onDeleteDownloadedTrack(track)
+
+                        TrackRowAction.MOVE_TO_PLAYLIST,
+                        TrackRowAction.REMOVE_FROM_PLAYLIST,
+                        TrackRowAction.DOWNLOAD_TRACK -> Unit
+                    }
+                }
+            )
+        }
+
+        if (filteredTracks.isEmpty() && !uiState.isLoading) {
+            item(key = "library_tracks_empty", contentType = "empty_text") {
+                Text(
+                    text = stringResource(selectedTrackFilter.emptyTextRes),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
-        Spacer(modifier = Modifier.height(dimens.spacingMd))
 
-        // Свайп между подразделами. Pager — фиксированный контейнер под
-        // переключателем: он получает остаток высоты через weight(1f) и
-        // clipToBounds, поэтому содержимое страниц не выезжает за его границы
-        // (в TabRow, под мини-плеер и нижнюю панель). Корень КАЖДОЙ страницы —
-        // на весь размер, с собственным clipToBounds и непрозрачной заливкой
-        // из темы, поэтому страницы с разными раскладками не перекрывают друг
-        // друга во время свайпа; смещений и alpha на корне нет.
-        HorizontalPager(
-            state = pagerState,
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .clipToBounds()
-        ) { page ->
-            when (MusicTab.entries[page]) {
-                MusicTab.LIBRARY -> LazyColumn(
-                    state = libraryListState,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clipToBounds()
-                        .background(MaterialTheme.colorScheme.background),
-                    contentPadding = PaddingValues(
-                        bottom = contentPadding.calculateBottomPadding()
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(dimens.spacingSm)
-                ) {
-                    // Главное содержимое вкладки — сетка плейлистов 2×N. Вертикальная
-                    // прокрутка здесь ОДНА (LazyColumn); каждый ряд — пара карточек,
-                    // у нечётного остатка справа пустой слот той же ширины.
-                    item(key = "library_playlists_title") {
-                        Text(
-                            text = stringResource(R.string.library_playlists_title),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-
-                    items(
-                        items = orderedPlaylists.chunked(2),
-                        key = { row -> row.joinToString("_") { it.id.toString() } }
-                    ) { row ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(dimens.spacingSm)
-                        ) {
-                            row.forEach { playlist ->
-                                val isSystem = playlist.isSystem ||
-                                    playlist.id == PlaylistEntity.FAVORITES_PLAYLIST_ID
-                                // Stage 3: иконка копии каталога привязана по
-                                // `catalogId` (без колонки в Room): адрес берётся
-                                // из манифеста, файл — из кеша Stage 2. Нет адреса
-                                // или файла — карточка покажет запасную иконку.
-                                val catalogIconUrl = playlist.catalogId
-                                    ?.let(catalogIconUrls::get)
-                                PlaylistGridCard(
-                                    title = if (isSystem) favoritesTitle else playlist.name,
-                                    trackCount = playlist.trackCount,
-                                    isSystem = isSystem,
-                                    isCatalogCopy = !isSystem && playlist.catalogId != null,
-                                    catalogIconFile = catalogIconUrl
-                                        ?.let(catalogIconFiles::get),
-                                    downloadState = if (isSystem) null else downloadStates[playlist.id],
-                                    onClick = { onOpenPlaylist(playlist.id) },
-                                    onDelete = if (isSystem) null else ({ playlistDeleteTarget = playlist }),
-                                    onRetryDownload = if (isSystem) null else ({ playlistsViewModel.retryDownload(playlist.id) }),
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                            if (row.size == 1) {
-                                Spacer(modifier = Modifier.weight(1f))
-                            }
+        val spacerKey = "library_bottom_spacer_$selectedTrackFilter"
+        item(key = spacerKey, contentType = "spacer") {
+            val minimum = dimens.spacingXl
+            val reserve = with(LocalDensity.current) { filterSpacePx.toDp() }
+            Spacer(modifier = Modifier.height(maxOf(minimum, reserve)))
+            if (reserve > minimum) {
+                LaunchedEffect(listState, spacerKey) {
+                    snapshotFlow { listState.layoutInfo }.collect { layout ->
+                        val spacer = layout.visibleItemsInfo.lastOrNull { it.key == spacerKey }
+                            ?: return@collect
+                        // Если до конца дошли прокруткой длинной выдачи, запас уже не нужен.
+                        val available = if (layout.visibleItemsInfo.any { it.key == "library_track_filters" }) {
+                            layout.viewportEndOffset - layout.afterContentPadding - spacer.offset
+                        } else {
+                            0
                         }
-                    }
-
-                    // Stage 3: заголовок «Треки» и компактная кнопка «+ Добавить»
-                    // в одной строке. Кнопка открывает ПРЕЖНЕЕ меню «Выбрать файлы» /
-                    // «Выбрать папку целиком» — SAF-лаунчеры и логика импорта не
-                    // менялись; громоздкая карточка «Файлы с устройства» убрана.
-                    item(key = "library_tracks_header") {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .defaultMinSize(minHeight = dimens.minTouchTarget),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = stringResource(R.string.library_tracks_title),
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Box {
-                                TextButton(
-                                    onClick = { showAddAudioMenu = true },
-                                    modifier = Modifier.defaultMinSize(
-                                        minHeight = dimens.minTouchTarget
-                                    )
-                                ) {
-                                    Text(
-                                        text = stringResource(R.string.library_files_add),
-                                        style = MaterialTheme.typography.labelLarge
-                                    )
-                                }
-                                DropdownMenu(
-                                    expanded = showAddAudioMenu,
-                                    onDismissRequest = { showAddAudioMenu = false },
-                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                                ) {
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                text = stringResource(R.string.btn_choose_files),
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                color = MaterialTheme.colorScheme.onSurface
-                                            )
-                                        },
-                                        onClick = {
-                                            showAddAudioMenu = false
-                                            filePickerLauncher.launch(
-                                                arrayOf(
-                                                    "audio/*",
-                                                    "application/ogg",
-                                                    "application/x-flac"
-                                                )
-                                            )
-                                        }
-                                    )
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                text = stringResource(R.string.btn_choose_folder),
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                color = MaterialTheme.colorScheme.onSurface
-                                            )
-                                        },
-                                        onClick = {
-                                            showAddAudioMenu = false
-                                            folderPickerLauncher.launch(null)
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    // Stage 3: фильтр самостоятельных треков. Без иконок (в том
-                    // числе без галочки у выбранного): выбор показывается только
-                    // цветом и контейнером из темы. FlowRow переносит длинную
-                    // подпись на крупном системном шрифте вместо обрезки.
-                    item(key = "library_track_filters") {
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(dimens.spacingSm),
-                            verticalArrangement = Arrangement.spacedBy(dimens.spacingXs)
-                        ) {
-                            LibraryTrackFilter.entries.forEach { filter ->
-                                val selected = filter == selectedTrackFilter
-                                FilterChip(
-                                    selected = selected,
-                                    onClick = { selectedTrackFilter = filter },
-                                    label = {
-                                        Text(
-                                            text = stringResource(filter.labelRes),
-                                            style = MaterialTheme.typography.labelLarge
-                                        )
-                                    },
-                                    modifier = Modifier.height(dimens.minTouchTarget),
-                                    shape = RoundedCornerShape(dimens.radiusPill),
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                        labelColor = MaterialTheme.colorScheme.onSurface,
-                                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                                    ),
-                                    border = FilterChipDefaults.filterChipBorder(
-                                        enabled = true,
-                                        selected = selected,
-                                        borderColor = MaterialTheme.colorScheme.outline,
-                                        selectedBorderColor = MaterialTheme.colorScheme.primary,
-                                        borderWidth = dimens.cardBorderWidth,
-                                        selectedBorderWidth = dimens.cardBorderWidth
-                                    )
-                                )
-                            }
-                        }
-                    }
-
-                    // Подсказка о содержимом фильтра «Скачанные»: тихая, мелкая,
-                    // показывается только один раз за всё время (флаг в DataStore).
-                    if (selectedTrackFilter == LibraryTrackFilter.DOWNLOADED &&
-                        showDownloadedFilterHint
-                    ) {
-                        item(key = "library_downloaded_filter_hint") {
-                            Text(
-                                text = stringResource(R.string.library_filter_downloaded_hint),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    // Индикатор загрузки при парсинге файлов
-                    if (uiState.isLoading) {
-                        item {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(dimens.spacingMd),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                CircularProgressIndicator(
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(dimens.iconSizeLg)
-                                )
-                            }
-                        }
-                    }
-
-                    // Подсказка про долгое нажатие исчезает после первого использования
-                    if (filteredTracks.isNotEmpty() && uiState.showLongPressHint) {
-                        item {
-                            Text(
-                                text = stringResource(R.string.music_long_press_hint),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Spacer(modifier = Modifier.height(dimens.spacingSm))
-                        }
-                    }
-
-                    // Список треков выбранного фильтра. Иконка происхождения видна
-                    // ТОЛЬКО в «Все»: в «Скачанных»/«Импортированных» источник и
-                    // так очевиден.
-                    items(
-                        items = filteredTracks,
-                        key = { it.id }
-                    ) { track ->
-                        // Активность — по стабильному URI: то же значение используют
-                        // строки плейлистов, состояние — из единственного serviceState.
-                        val isActive = uiState.currentTrack?.uri == track.uri
-                        TrackItemRow(
-                            track = track,
-                            isActive = isActive,
-                            isPlaying = isActive && uiState.isPlaying,
-                            isFavorite = track.uri in favoriteUris,
-                            source = if (selectedTrackFilter == LibraryTrackFilter.ALL) {
-                                TrackSource.fromValue(track.source)
-                            } else {
-                                null
-                            },
-                            onClick = { viewModel.onTrackRowClick(track) },
-                            onLongClick = {
-                                viewModel.onLongPressHintUsed()
-                                alarmEditorTrackId = track.id
-                                showAlarmEditor = true
-                            },
-                            onFavoriteClick = { viewModel.onFavoriteToggle(track) },
-                            // Part 3: «Удалить из памяти» появляется только у
-                            // реально скачанного файла (https + локальная
-                            // копия); у импортированных файлов — никогда.
-                            downloadStatus = if (track.uri in downloadedLibraryUris) {
-                                TrackDownloadStatus.Downloaded
-                            } else {
-                                TrackDownloadStatus.Unavailable
-                            },
-                            onMenuAction = { action ->
-                                when (action) {
-                                    TrackRowAction.ADD_TO_PLAYLIST -> {
-                                        pickerRequest = PlaylistPickerRequest(
-                                            mode = PlaylistPickerMode.ADD,
-                                            track = track.toPlaylistInput()
-                                        )
-                                    }
-
-                                    TrackRowAction.DELETE_TRACK -> deleteTarget = track
-
-                                    // Part 3, задача 1: удаляется только файл;
-                                    // строка библиотеки остаётся.
-                                    TrackRowAction.DELETE_DOWNLOADED ->
-                                        viewModel.onDeleteDownloadedTrack(track)
-
-                                    // Перемещение/удаление из плейлиста и одиночное
-                                    // скачивание в библиотеке недоступны: здесь
-                                    // самостоятельные треки библиотеки.
-                                    TrackRowAction.MOVE_TO_PLAYLIST,
-                                    TrackRowAction.REMOVE_FROM_PLAYLIST,
-                                    TrackRowAction.DOWNLOAD_TRACK -> Unit
-                                }
-                            }
-                        )
-                    }
-
-                    // Пустое состояние — своё для каждого фильтра, тихое и короткое.
-                    if (filteredTracks.isEmpty() && !uiState.isLoading) {
-                        item(key = "library_tracks_empty") {
-                            Text(
-                                text = stringResource(selectedTrackFilter.emptyTextRes),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    item {
-                        Spacer(modifier = Modifier.height(dimens.spacingXl))
-                    }
-                }
-
-                MusicTab.CATALOG -> LazyColumn(
-                    state = catalogListState,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clipToBounds()
-                        .background(MaterialTheme.colorScheme.background),
-                    contentPadding = PaddingValues(
-                        bottom = contentPadding.calculateBottomPadding()
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(dimens.spacingSm)
-                ) {
-                    // «Каталог» — плейлисты «От автора» из сети. Загрузка, ошибка
-                    // и «Повторить» остались прежними (AuthorPlaylistsSection).
-                    item {
-                        AuthorPlaylistsSection(
-                            state = authorState,
-                            addedPlaylistIds = authorAddedIds,
-                            iconFiles = catalogIconFiles,
-                            onRefresh = authorViewModel::refresh,
-                            onOpenPlaylist = { onOpenAuthorPlaylist(it.id) },
-                            onAddPlaylist = authorViewModel::addPlaylistToLibrary
-                        )
-                    }
-
-                    item {
-                        Spacer(modifier = Modifier.height(dimens.spacingXl))
+                        filterSpacePx = minOf(filterSpacePx, available.coerceAtLeast(0))
                     }
                 }
             }
         }
     }
 
-    // Тот же редактор, что используется в «Расписании»: трек уже выбран.
-    // Предпрослушивание в окне выбора мелодии идёт через тот же координатор
-    // сервиса (существующая привязка MusicViewModel, второго плеера нет).
-    val soundPreview = rememberSoundPreview(viewModel)
     if (showAlarmEditor) {
+        val scheduleViewModel: ScheduleViewModel = viewModel()
+        val soundPreview = rememberSoundPreview(viewModel)
         AlarmEditDialog(
             initialAlarm = null,
             tracks = uiState.tracks,
@@ -860,21 +1002,21 @@ fun MusicScreen(
         )
     }
 
-    // ОДИН нижний лист выбора плейлиста на экран «Музыка»;
-    // «Любимое» в списке нет — для него ♥.
     PlaylistPickerHost(
         request = pickerRequest,
         snackbarHostState = snackbarHostState,
         onDismiss = { pickerRequest = null }
     )
 
-    // «Удалить» в меню трека: подтверждение, затем существующая логика удаления.
-    // Файлы пользователя не удаляются — только запись БД и её связи.
     val trackToDelete = deleteTarget
     if (trackToDelete != null) {
         AppConfirmDialog(
             title = stringResource(R.string.track_delete_title),
-            message = stringResource(R.string.track_delete_message, trackToDelete.title),
+            message = stringResource(
+                if (trackToDelete.source == TrackSource.GENERATED.value) R.string.generator_delete_message
+                else R.string.track_delete_message,
+                trackToDelete.title
+            ),
             confirmLabel = stringResource(R.string.action_delete_track),
             onConfirm = {
                 deleteTarget = null
@@ -884,12 +1026,9 @@ fun MusicScreen(
         )
     }
 
-    // Часть 3: удаление плейлиста по долгому нажатию на карточку карусели.
-    // Тот же диалог подтверждения, что и у других разрушающих действий; если
-    // плейлист используют будильники — предупреждение (удаление остаётся возможным).
-    // «Любимое» сюда не попадает: меню у него нет, репозиторий тоже защищает.
     val playlistToDelete = playlistDeleteTarget
     if (playlistToDelete != null) {
+        val alarmUsage by playlistsViewModel.alarmUsage.collectAsStateWithLifecycle()
         val usedByAlarms = (alarmUsage[playlistToDelete.id] ?: 0) > 0
         AppConfirmDialog(
             title = stringResource(R.string.playlist_delete_title),
@@ -908,10 +1047,47 @@ fun MusicScreen(
     }
 }
 
+@Composable
+private fun CatalogTabPage(
+    listState: LazyListState,
+    contentPadding: PaddingValues,
+    onOpenAuthorPlaylist: (String) -> Unit,
+    authorViewModel: AuthorPlaylistsViewModel
+) {
+    val dimens = AppTheme.dimens
+    val authorState by authorViewModel.state.collectAsStateWithLifecycle()
+    val authorAddedIds by authorViewModel.addedPlaylistIds.collectAsStateWithLifecycle()
+    val catalogIconFiles by authorViewModel.iconFiles.collectAsStateWithLifecycle()
+
+    LazyColumn(
+        state = listState,
+        modifier = Modifier
+            .fillMaxSize()
+            .clipToBounds()
+            .background(MaterialTheme.colorScheme.background),
+        contentPadding = contentPadding,
+        verticalArrangement = Arrangement.spacedBy(dimens.spacingSm)
+    ) {
+        authorPlaylistsItems(
+            state = authorState,
+            addedPlaylistIds = authorAddedIds,
+            iconFiles = catalogIconFiles,
+            onRefresh = authorViewModel::refresh,
+            onOpenPlaylist = { onOpenAuthorPlaylist(it.id) },
+            onAddPlaylist = authorViewModel::addPlaylistToLibrary
+        )
+
+        item(key = "catalog_bottom_spacer", contentType = "spacer") {
+            Spacer(modifier = Modifier.height(dimens.spacingXl))
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TrackItemRow(
     track: TrackEntity,
+    nowMs: Long,
     isActive: Boolean,
     isPlaying: Boolean,
     isFavorite: Boolean,
@@ -927,14 +1103,16 @@ private fun TrackItemRow(
 ) {
     val dimens = AppTheme.dimens
 
+    val shape = RoundedCornerShape(dimens.radiusMd)
     Surface(
         modifier = modifier
             .fillMaxWidth()
+            .clip(shape)
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onLongClick
             ),
-        shape = RoundedCornerShape(dimens.radiusMd),
+        shape = shape,
         color = if (isActive) MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(
             width = dimens.cardBorderWidth,
@@ -952,7 +1130,6 @@ private fun TrackItemRow(
                     .size(dimens.trackIconContainerSize),
                 contentAlignment = Alignment.Center
             ) {
-                // «♪» у обычных строк, эквалайзер/пауза — только у играющего трека.
                 TrackPlaybackIndicator(
                     isActive = isActive,
                     isPlaying = isPlaying
@@ -971,31 +1148,29 @@ private fun TrackItemRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                // Фидбек: исполнитель больше НЕ показывается нигде. На его
-                // месте — читаемая длительность трека («3 мин», «1 час 3 мин»)
-                // через ЕДИНЫЙ форматтер `formatTrackDuration`: секунд в списке
-                // нет, неизвестная длительность не даёт placeholder'а.
-                // Тихая иконка происхождения (Stage 3) остаётся перед
-                // длительностью и ТОЛЬКО в фильтре «Все»; размер и прозрачность —
-                // из AppDimens, цвет — onSurfaceVariant темы, подпись для
-                // TalkBack — из strings.xml.
-                val durationText = formatTrackDuration(track.durationMs)
+                val subtitleText = formatTrackSubtitle(
+                    durationMs = track.durationMs,
+                    createdAtMs = if (track.source == TrackSource.GENERATED.value) track.dateAdded else 0L,
+                    nowMs = nowMs
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (source != null) {
                         Icon(
-                            imageVector = if (source == TrackSource.DOWNLOADED) {
-                                Icons.Outlined.Download
-                            } else {
-                                Icons.Outlined.Smartphone
+                            imageVector = when (source) {
+                                TrackSource.DOWNLOADED -> Icons.Outlined.Download
+                                TrackSource.IMPORTED -> Icons.Outlined.Smartphone
+                                TrackSource.YOUTUBE -> Icons.Outlined.SmartDisplay
+                                TrackSource.GENERATED -> Icons.Outlined.GraphicEq
                             },
                             contentDescription = stringResource(
-                                if (source == TrackSource.DOWNLOADED) {
-                                    R.string.track_source_downloaded
-                                } else {
-                                    R.string.track_source_imported
+                                when (source) {
+                                    TrackSource.DOWNLOADED -> R.string.track_source_downloaded
+                                    TrackSource.IMPORTED -> R.string.track_source_imported
+                                    TrackSource.YOUTUBE -> R.string.library_filter_youtube
+                                    TrackSource.GENERATED -> R.string.music_tab_generator
                                 }
                             ),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(
@@ -1005,9 +1180,9 @@ private fun TrackItemRow(
                         )
                         Spacer(modifier = Modifier.width(dimens.spacingXs))
                     }
-                    if (durationText != null) {
+                    if (subtitleText != null) {
                         Text(
-                            text = durationText,
+                            text = subtitleText,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -1020,19 +1195,114 @@ private fun TrackItemRow(
 
             Spacer(modifier = Modifier.width(dimens.spacingXs))
 
-            // ♥ «Любимое»: общий компонент с экраном плейлиста, трек не запускает
             FavoriteToggleButton(
                 isFavorite = isFavorite,
                 onToggle = onFavoriteClick
             )
 
-            // Единое меню строки трека: «Добавить в плейлист…», «Удалить»
-            // и «Удалить из памяти» только для скачанного файла (Part 3).
             TrackRowMenu(
                 context = TrackRowContext.Library,
+                generated = track.source == TrackSource.GENERATED.value,
                 downloadStatus = downloadStatus,
                 onAction = onMenuAction
             )
+        }
+    }
+}
+
+@Composable
+private fun LibraryFilterRow(
+    filters: List<LibraryTrackFilter>,
+    selectedFilter: LibraryTrackFilter,
+    onSelectFilter: (LibraryTrackFilter) -> Unit
+) {
+    val dimens = AppTheme.dimens
+    val colors = MaterialTheme.colorScheme
+    val density = LocalDensity.current
+    val textMeasurer = rememberTextMeasurer()
+    val baseStyle = MaterialTheme.typography.bodyMedium
+    val labels = filters.map { stringResource(it.labelRes) }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val metrics = remember(
+            constraints.maxWidth,
+            labels,
+            baseStyle,
+            density.density,
+            density.fontScale
+        ) {
+            val labelWidths = labels.map { text ->
+                textMeasurer.measure(
+                    text = text,
+                    style = baseStyle,
+                    maxLines = 1,
+                    softWrap = false
+                ).size.width
+            }
+            with(density) {
+                computeFilterChipRowMetrics(
+                    availableWidthPx = constraints.maxWidth,
+                    labelWidthsPx = labelWidths,
+                    gapPx = dimens.spacingXs.roundToPx(),
+                    borderWidthPx = dimens.cardBorderWidth.roundToPx(),
+                    preferredPaddingPx = dimens.filterChipHorizontalPadding.roundToPx(),
+                    minPaddingPx = dimens.filterChipMinHorizontalPadding.roundToPx()
+                )
+            }
+        }
+        val horizontalPadding = with(density) { metrics.horizontalPaddingPx.toDp() }
+        val chipTextStyle = remember(baseStyle, metrics.fontScaleFactor) {
+            if (metrics.fontScaleFactor >= 0.999f) {
+                baseStyle
+            } else {
+                baseStyle.copy(fontSize = baseStyle.fontSize * metrics.fontScaleFactor)
+            }
+        }
+        val chipShape = RoundedCornerShape(dimens.radiusPill)
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(dimens.spacingXs),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            filters.forEachIndexed { index, filter ->
+                val selected = filter == selectedFilter
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = dimens.minTouchTarget)
+                        .clip(chipShape)
+                        .selectable(
+                            selected = selected,
+                            role = Role.Tab,
+                            onClick = { onSelectFilter(filter) }
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        modifier = Modifier.height(dimens.filterChipHeight),
+                        shape = chipShape,
+                        color = if (selected) colors.primaryContainer else colors.surfaceContainerHigh,
+                        border = BorderStroke(
+                            width = dimens.cardBorderWidth,
+                            color = if (selected) colors.primary else colors.outline
+                        )
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = horizontalPadding),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = labels[index],
+                                style = chipTextStyle,
+                                color = if (selected) colors.onPrimaryContainer else colors.onSurface,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

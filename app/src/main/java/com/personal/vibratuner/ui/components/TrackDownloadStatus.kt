@@ -13,13 +13,15 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.personal.vibratuner.R
 import com.personal.vibratuner.data.download.PlaylistDownloadKeys
 import com.personal.vibratuner.data.download.SingleTrackDownloadState
@@ -37,6 +39,7 @@ import kotlinx.coroutines.withContext
  * - [Running] — загрузка идёт, меню показывает недоступное «Скачивается…»;
  * - [Downloaded] — файл уже на устройстве, повторно не предлагается.
  */
+@Immutable
 sealed interface TrackDownloadStatus {
     data object Unavailable : TrackDownloadStatus
     data object Available : TrackDownloadStatus
@@ -129,9 +132,10 @@ fun rememberDownloadedTrackUris(
     downloads: TrackDownloadManager,
     urls: List<String>
 ): Set<String> {
-    val fileGeneration by downloads.fileGeneration.collectAsState()
+    val fileGeneration by downloads.fileGeneration.collectAsStateWithLifecycle()
+    val initial = remember(urls, fileGeneration) { downloads.cachedDownloadedUris(urls) }
     return produceState(
-        initialValue = emptySet<String>(),
+        initialValue = initial,
         key1 = urls,
         key2 = fileGeneration
     ) {

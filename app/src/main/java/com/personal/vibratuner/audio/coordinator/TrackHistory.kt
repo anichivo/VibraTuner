@@ -1,6 +1,7 @@
 package com.personal.vibratuner.audio.coordinator
 
 import com.personal.vibratuner.data.local.db.TrackEntity
+import com.personal.vibratuner.audio.generator.LIVE_GENERATOR_URI
 
 /**
  * История реально проигранных треков для кнопки «Предыдущий» (этап 3).
@@ -31,6 +32,7 @@ class TrackHistory(private val capacity: Int = DEFAULT_CAPACITY) {
         val outgoing = currentTrack
         if (recordInHistory &&
             outgoing != null &&
+            outgoing.uri != LIVE_GENERATOR_URI &&
             !sameTrack(outgoing, track)
         ) {
             previousTracks.addLast(outgoing)

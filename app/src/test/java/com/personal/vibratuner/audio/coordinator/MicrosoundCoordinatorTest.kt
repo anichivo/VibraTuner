@@ -47,7 +47,7 @@ class MicrosoundCoordinatorTest {
         assertTrue(triggerActions.any { it is CoordinatorAction.PlayMicroSoundTrack && it.uri == "content://sounds/bell.wav" })
 
         // 3. Завершение микрозвука -> возврат к музыке без нарастания
-        val completeActions = coordinator.processEvent(CoordinatorEvent.MicroSoundCompleted)
+        val completeActions = coordinator.processEvent(CoordinatorEvent.MicroSoundCompleted())
         assertTrue(coordinator.state is CoordinatorState.MusicPlaying)
         val resumedState = coordinator.state as CoordinatorState.MusicPlaying
         assertEquals(sampleMusic, resumedState.currentTrack)
@@ -84,8 +84,6 @@ class MicrosoundCoordinatorTest {
 
         assertTrue(coordinator.state is CoordinatorState.MicroSoundActive)
         val microState = coordinator.state as CoordinatorState.MicroSoundActive
-        assertFalse("Окно тишины отменяется, остаток не переносится", microState.wasInChoppyPause)
-        assertEquals(0L, microState.choppyPauseRemainingMs)
         assertTrue("Музыка ставится на паузу на время микрозвука", microState.resumeMusicAfter)
         assertTrue(microActions.any { it is CoordinatorAction.PauseMusicPlayback })
         assertTrue("Усиление музыки восстанавливается", microActions.any { it is CoordinatorAction.UnmuteMusicPlayback })
@@ -146,7 +144,7 @@ class MicrosoundCoordinatorTest {
         assertTrue("Третий должен быть отклонён с предупреждением", dropActions.any { it is CoordinatorAction.LogMessage && it.isWarning })
 
         // 4. Первый микрозвук завершается -> автоматически стартует второй из очереди
-        val startQueuedActions = coordinator.processEvent(CoordinatorEvent.MicroSoundCompleted)
+        val startQueuedActions = coordinator.processEvent(CoordinatorEvent.MicroSoundCompleted())
         assertTrue(coordinator.state is CoordinatorState.MicroSoundActive)
         val statePlayingQueued = coordinator.state as CoordinatorState.MicroSoundActive
         assertEquals("content://sounds/2.wav", statePlayingQueued.soundUri)
@@ -154,7 +152,7 @@ class MicrosoundCoordinatorTest {
         assertTrue(startQueuedActions.any { it is CoordinatorAction.PlayMicroSoundTrack && it.uri == "content://sounds/2.wav" })
 
         // 5. Второй микрозвук завершается -> покой
-        coordinator.processEvent(CoordinatorEvent.MicroSoundCompleted)
+        coordinator.processEvent(CoordinatorEvent.MicroSoundCompleted())
         assertEquals(CoordinatorState.Idle, coordinator.state)
     }
 
@@ -238,5 +236,60 @@ class MicrosoundCoordinatorTest {
         // Проверяем, что следующий микрозвук запланирован, а приложение не упало
         assertEquals(1_000_000L + 40 * 60_000L, nextScheduledTime)
         assertTrue("Следующее время должно быть в будущем", nextScheduledTime > 1_000_000L)
+    }
+
+    @Test
+    fun queuedSoundGetsFullTimeoutAfterPreviousSoundEnds() {
+        coordinator.processEvent(CoordinatorEvent.TriggerMicroSound("first", timestampMs = 1_000L))
+        coordinator.processEvent(
+            CoordinatorEvent.TriggerMicroSound("second", timestampMs = 2_000L, maxDurationMs = 3_000L)
+        )
+        coordinator.processEvent(CoordinatorEvent.MicroSoundCompleted(9_000L))
+
+        coordinator.processEvent(CoordinatorEvent.WatchdogTimeoutTick(11_999L))
+        assertEquals("second", (coordinator.state as? CoordinatorState.MicroSoundActive)?.soundUri)
+        coordinator.processEvent(CoordinatorEvent.WatchdogTimeoutTick(12_000L))
+        assertEquals(CoordinatorState.Idle, coordinator.state)
+    }
+
+    @Test
+    fun timeoutOfFirstSoundStartsNewDeadlineForQueuedSound() {
+        coordinator.processEvent(
+            CoordinatorEvent.TriggerMicroSound("first", timestampMs = 1_000L, maxDurationMs = 5_000L)
+        )
+        coordinator.processEvent(CoordinatorEvent.TriggerMicroSound("second", timestampMs = 2_000L))
+        coordinator.processEvent(CoordinatorEvent.WatchdogTimeoutTick(6_500L))
+        assertEquals(6_500L, (coordinator.state as CoordinatorState.MicroSoundActive).startedAtMs)
+    }
+
+    @Test
+    fun rejectedMusicEventsKeepAlarmAndActiveMicrosound() {
+        coordinator.processEvent(CoordinatorEvent.UserPlay(sampleMusic, isAlarm = true))
+        coordinator.processEvent(CoordinatorEvent.TriggerMicroSound("sound"))
+        val sound = coordinator.currentSound.value
+        assertNotNull(sound)
+        for (event in listOf(
+            CoordinatorEvent.UserPause, CoordinatorEvent.UserNext,
+            CoordinatorEvent.TrackEnded, CoordinatorEvent.TrackError(sampleMusic, null)
+        )) {
+            coordinator.processEvent(event)
+            assertEquals(sound, coordinator.currentSound.value)
+            assertTrue(coordinator.alarmMusicActive)
+        }
+        val actions = coordinator.processEvent(CoordinatorEvent.MicroSoundCompleted())
+        assertTrue(actions.contains(CoordinatorAction.ResumeMusicPlayback))
+        assertTrue(coordinator.alarmMusicActive)
+    }
+
+    @Test
+    fun queuedSoundGetsFullTimeoutAfterPreviousError() {
+        coordinator.processEvent(CoordinatorEvent.TriggerMicroSound("first", timestampMs = 1_000L))
+        coordinator.processEvent(CoordinatorEvent.TriggerMicroSound("second", timestampMs = 2_000L))
+
+        coordinator.processEvent(CoordinatorEvent.MicroSoundError(null, timestampMs = 8_000L))
+
+        val active = coordinator.state as CoordinatorState.MicroSoundActive
+        assertEquals("second", active.soundUri)
+        assertEquals(8_000L, active.startedAtMs)
     }
 }

@@ -4,25 +4,24 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.util.Log
-import com.personal.vibratuner.MainActivity
 import com.personal.vibratuner.VibraTunerApplication
-import com.personal.vibratuner.audio.PlaybackTiming
-import com.personal.vibratuner.audio.eq.EqualizerSettings
 import com.personal.vibratuner.audio.microsound.PinnedMicrosoundSettings
+import com.personal.vibratuner.core.platform.AlarmScheduleMode
 import com.personal.vibratuner.core.platform.PlatformCompat
 import com.personal.vibratuner.data.local.db.AlarmEntity
 import com.personal.vibratuner.receiver.AlarmReceiver
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /**
- * Планировщик будильников приложения через AlarmManager.setAlarmClock.
+ * Планировщик сеансов приложения через AlarmManager.setExactAndAllowWhileIdle
+ * (без системной иконки будильника в строке состояния).
  */
 object AlarmScheduler {
     private const val TAG = "AlarmScheduler"
     private const val ALARM_PENDING_INTENT_REQ = 2001
-    private const val SHOW_PENDING_INTENT_REQ = 2002
 
     /**
      * Перепланирование не должно выполняться параллельно: иначе два вызова
@@ -40,16 +39,24 @@ object AlarmScheduler {
      * @param reason причина перепланирования — только для строки в логе
      * (загрузка / правка будильника / смена настроек / срабатывание).
      */
-    suspend fun rescheduleAll(context: Context, reason: String) {
+    suspend fun rescheduleAll(
+        context: Context,
+        reason: String,
+        minReferenceTimeMs: Long = 0L
+    ) {
         rescheduleMutex.withLock {
-            rescheduleAllLocked(context, reason)
+            rescheduleAllLocked(context, reason, minReferenceTimeMs)
         }
     }
 
-    private suspend fun rescheduleAllLocked(context: Context, reason: String) {
+    private suspend fun rescheduleAllLocked(
+        context: Context,
+        reason: String,
+        minReferenceTimeMs: Long
+    ) {
         val app = VibraTunerApplication.instance
         val alarms = app.database.alarmDao().getEnabledAlarms()
-        val now = System.currentTimeMillis()
+        val now = maxOf(System.currentTimeMillis(), minReferenceTimeMs)
         val pinnedSettings = loadPinnedMicrosoundSettings()
         Log.i(
             TAG,
@@ -84,17 +91,17 @@ object AlarmScheduler {
                 "Ближайший будильник id=${nextAlarm.id} на T=$earliestTriggerMillis " +
                     "(через ${(earliestTriggerMillis - now) / 1000} с)"
             )
-            scheduleAlarmClock(context, nextAlarm, earliestTriggerMillis)
-            // Скорость нужна только предзвуку: его старт считается от реального
-            // времени звучания файла (media / speed).
-            val playbackSpeed = PlaybackTiming.effectiveSpeed(loadEqualizerSettings())
-            PinnedMicrosoundScheduler.schedule(
-                context = context,
-                settings = pinnedSettings,
-                alarmId = nextAlarm.id,
-                alarmTriggerMs = earliestTriggerMillis,
-                playbackSpeed = playbackSpeed
-            )
+            if (scheduleSessionAlarm(context, nextAlarm, earliestTriggerMillis)) {
+                // Эквалайзер на микрозвуки не действует, поэтому предзвук всегда играет на 1x.
+                PinnedMicrosoundScheduler.schedule(
+                    context = context,
+                    settings = pinnedSettings,
+                    alarmId = nextAlarm.id,
+                    alarmTriggerMs = earliestTriggerMillis
+                )
+            } else {
+                Log.w(TAG, "Предзвук не планируется: основной будильник id=${nextAlarm.id} не установлен")
+            }
         } else {
             Log.i(TAG, "Нет включённых будильников: будильник и предзвук отменены")
             cancelCurrentAlarm(context)
@@ -104,27 +111,19 @@ object AlarmScheduler {
     private suspend fun loadPinnedMicrosoundSettings(): PinnedMicrosoundSettings {
         return try {
             VibraTunerApplication.instance.preferencesDataStore.pinnedMicrosoundFlow.first()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Не удалось прочитать настройки закреплённого микрозвука", e)
             PinnedMicrosoundSettings()
         }
     }
 
-    /**
-     * Текущая скорость эквалайзера нужна предзвуку: его старт считается от
-     * РЕАЛЬНОГО времени звучания файла (media / speed). Ошибка чтения не должна
-     * отменять планирование будильника — работаем как на 1x.
-     */
-    private suspend fun loadEqualizerSettings(): EqualizerSettings {
-        return try {
-            VibraTunerApplication.instance.equalizerRepository.settings.first()
-        } catch (e: Exception) {
-            Log.e(TAG, "Не удалось прочитать настройки эквалайзера для предзвука", e)
-            EqualizerSettings.DEFAULT
-        }
-    }
-
-    private fun scheduleAlarmClock(context: Context, alarm: AlarmEntity, triggerTime: Long) {
+    private fun scheduleSessionAlarm(
+        context: Context,
+        alarm: AlarmEntity,
+        triggerTime: Long
+    ): Boolean {
         val alarmIntent = Intent(context, AlarmReceiver::class.java).apply {
             action = AlarmReceiver.ACTION_FIRE_ALARM
             putExtra(AlarmReceiver.EXTRA_ALARM_ID, alarm.id)
@@ -149,26 +148,28 @@ object AlarmScheduler {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val showIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val showPendingIntent = PendingIntent.getActivity(
-            context,
-            SHOW_PENDING_INTENT_REQ,
-            showIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val success = PlatformCompat.setAlarmClockSafely(
+        val mode = PlatformCompat.scheduleSessionAlarm(
             context = context,
             triggerTimeMillis = triggerTime,
-            showIntent = showPendingIntent,
-            alarmIntent = pendingIntent
+            operation = pendingIntent
         )
-        if (success) {
-            Log.i(TAG, "Успешно запланирован будильник id=${alarm.id} на $triggerTime")
-        } else {
-            Log.w(TAG, "Не удалось установить будильник id=${alarm.id}")
+        return when (mode) {
+            AlarmScheduleMode.EXACT -> {
+                Log.i(TAG, "Успешно запланирован будильник id=${alarm.id} на $triggerTime (режим: EXACT)")
+                true
+            }
+            AlarmScheduleMode.INEXACT -> {
+                Log.w(
+                    TAG,
+                    "Будильник id=${alarm.id} запланирован на $triggerTime в неточном режиме " +
+                        "(INEXACT): точные будильники недоступны"
+                )
+                true
+            }
+            AlarmScheduleMode.FAILED -> {
+                Log.w(TAG, "Не удалось установить будильник id=${alarm.id}")
+                false
+            }
         }
     }
 

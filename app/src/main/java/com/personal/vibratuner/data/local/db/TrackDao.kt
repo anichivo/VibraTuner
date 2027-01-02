@@ -15,6 +15,9 @@ interface TrackDao {
     @Query("SELECT * FROM tracks ORDER BY dateAdded ASC")
     suspend fun getAllTracks(): List<TrackEntity>
 
+    @Query("SELECT uri FROM tracks")
+    suspend fun getAllTrackUris(): List<String>
+
     /** Один трек по id — для восстановления последней сессии (Part 2). */
     @Query("SELECT * FROM tracks WHERE id = :id LIMIT 1")
     suspend fun getTrackById(id: Long): TrackEntity?
@@ -51,12 +54,18 @@ interface TrackDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertTracks(tracks: List<TrackEntity>): List<Long>
 
+    /**
+     * Обновляет параметры сохранённого трека генератора на месте (в одной
+     * транзакции обновляет и связи плейлистов по прежнему URI). Схема БД не меняется.
+     */
+    suspend fun updateGeneratedTrack(
+        id: Long,
+        oldUri: String,
+        newUri: String,
+        title: String,
+        durationMs: Long
+    ): Boolean
+
     @Delete
     suspend fun deleteTrack(track: TrackEntity)
-
-    @Query("DELETE FROM tracks WHERE id = :id")
-    suspend fun deleteById(id: Long)
-
-    @Query("DELETE FROM tracks")
-    suspend fun clearAll()
 }

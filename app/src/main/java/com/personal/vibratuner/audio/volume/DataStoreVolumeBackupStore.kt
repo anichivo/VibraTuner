@@ -23,6 +23,7 @@ class DataStoreVolumeBackupStore(context: Context) : VolumeBackupStore {
         val preferences = dataStore.data.first()
         val originals = mutableMapOf<Int, Int>()
         val targets = mutableMapOf<Int, Int>()
+        val previous = mutableMapOf<Int, Int>()
         preferences.asMap().forEach { (key, value) ->
             val name = key.name
             if (!name.startsWith(KEY_PREFIX)) return@forEach
@@ -31,17 +32,24 @@ class DataStoreVolumeBackupStore(context: Context) : VolumeBackupStore {
                 .toIntOrNull()
                 ?: return@forEach
             val number = value as? Int ?: return@forEach
-            if (name.endsWith(SUFFIX_TARGET)) {
-                targets[stream] = number
-            } else {
-                originals[stream] = number
+            when {
+                name.endsWith(SUFFIX_TARGET) -> targets[stream] = number
+                name.endsWith(SUFFIX_ORIGINAL) -> originals[stream] = number
+                name.endsWith(SUFFIX_PREVIOUS) -> previous[stream] = number
             }
         }
         return buildMap {
             originals.forEach { (stream, original) ->
                 val target = targets[stream] ?: return@forEach
-                if (stream < 0 || original < 0 || target <= 0) return@forEach
-                put(stream, VolumeBackupEntry(original = original, target = target))
+                if (stream < 0 || original < 0 || target < 0) return@forEach
+                put(
+                    stream,
+                    VolumeBackupEntry(
+                        original = original,
+                        target = target,
+                        previousTarget = previous[stream]
+                    )
+                )
             }
         }
     }
@@ -52,9 +60,10 @@ class DataStoreVolumeBackupStore(context: Context) : VolumeBackupStore {
                 .filter { it.name.startsWith(KEY_PREFIX) }
                 .forEach { preferences.remove(it) }
             entries.forEach { (stream, entry) ->
-                if (stream < 0 || entry.original < 0 || entry.target <= 0) return@forEach
+                if (stream < 0 || entry.original < 0 || entry.target < 0) return@forEach
                 preferences[keyOriginal(stream)] = entry.original
                 preferences[keyTarget(stream)] = entry.target
+                entry.previousTarget?.let { preferences[keyPrevious(stream)] = it }
             }
         }
     }
@@ -63,6 +72,9 @@ class DataStoreVolumeBackupStore(context: Context) : VolumeBackupStore {
         const val KEY_PREFIX = "system_volume_backup_"
         const val SUFFIX_ORIGINAL = "_original"
         const val SUFFIX_TARGET = "_target"
+        const val SUFFIX_PREVIOUS = "_previous"
+
+        fun keyPrevious(stream: Int) = intPreferencesKey("$KEY_PREFIX${stream}$SUFFIX_PREVIOUS")
 
         fun keyOriginal(stream: Int) = intPreferencesKey("$KEY_PREFIX${stream}$SUFFIX_ORIGINAL")
 

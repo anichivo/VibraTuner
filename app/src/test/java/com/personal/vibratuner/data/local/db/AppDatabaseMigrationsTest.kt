@@ -62,9 +62,9 @@ class AppDatabaseMigrationsTest {
         assertTrue(sql.contains("REAL"))
         assertTrue(sql.contains("NOT NULL"))
         assertTrue(sql.contains("DEFAULT 0.8"))
-        // Новый будильник по умолчанию имеет ту же громкость 80%.
-        assertEquals(0.8f, AlarmEntity(hour = 7, minute = 0).gain, 0.001f)
-        assertEquals(0.8f, AlarmEntity.DEFAULT_GAIN, 0.001f)
+        // Новый будильник по умолчанию имеет громкость 50%.
+        assertEquals(0.5f, AlarmEntity(hour = 7, minute = 0).gain, 0.001f)
+        assertEquals(0.5f, AlarmEntity.DEFAULT_GAIN, 0.001f)
     }
 
     @Test

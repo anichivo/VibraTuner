@@ -14,6 +14,27 @@ import org.junit.Test
 class BuiltinMicrosoundCatalogTest {
 
     @Test
+    fun pickerLibrariesShareOnlyRecordingsPresentInBothFolders() {
+        val catalog = BuiltinMicrosoundCatalog
+        val speaker = catalog.speakerSounds.map { it.id }.toSet()
+        val regular = catalog.regularSounds.map { it.id }.toSet()
+        assertEquals(setOf("bluetooth_connected", "yandex_speaker_activation"), speaker intersect regular)
+        assertEquals(catalog.entries.map { it.id }.toSet(), speaker union regular)
+        assertEquals("builtin:s3_power_on", catalog.defaultStoredUri())
+        assertTrue("s3_power_on" in speaker && "notification_2" in speaker && "windows" in speaker)
+        assertTrue("telegram" in regular && "notification" in regular && "doorbell" in regular)
+        val newRegular = setOf(
+            "iphone_ringtone",
+            "phone_vibration",
+            "short_triple_vibration",
+            "desk_alarm_clock",
+            "glass_knock",
+            "knocks_15s"
+        )
+        assertTrue(newRegular.all { it in regular && it !in speaker })
+    }
+
+    @Test
     fun catalogIsNotEmpty() {
         assertTrue(BuiltinMicrosoundCatalog.entries.isNotEmpty())
     }

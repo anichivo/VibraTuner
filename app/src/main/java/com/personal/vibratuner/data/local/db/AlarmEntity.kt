@@ -34,9 +34,8 @@ enum class AlarmSoundSource(val value: String) {
  * @property trackId Выбранный трек будильника. `null` — вся библиотека (цикл/перемешивание).
  *                   Ссылка очищается вручную при удалении трека (см. AlarmTrackReference),
  *                   внешний ключ SQLite не включён в нативной реализации БД.
- * @property gain Громкость сигнала будильника (0.0f–1.0f, по умолчанию 0.8f).
- *                Для запущенного будильником воспроизведения это целевое усиление
- *                музыки (громкость сеанса), ограниченное диапазоном 0..1.
+ * @property gain Громкость сигнала будильника (0.0f–1.0f, по умолчанию 0.5f).
+ *                Доля максимальной системной громкости при разрешённом управлении.
  * @property sourceType Источник звука: [AlarmSoundSource.TRACK] (один трек/вся библиотека)
  *           или [AlarmSoundSource.PLAYLIST]. Старые будильники — TRACK.
  * @property playlistId Локальный плейлист для источника PLAYLIST. Внешнего ключа НЕТ:
@@ -78,7 +77,7 @@ data class AlarmEntity(
         get() = isPlaylistSource && catalogPlaylistId != null
 
     companion object {
-        /** Громкость будильника по умолчанию — 80%. */
-        const val DEFAULT_GAIN = 0.8f
+        /** Громкость будильника по умолчанию — 50%. */
+        const val DEFAULT_GAIN = 0.5f
     }
 }

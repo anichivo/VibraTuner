@@ -30,7 +30,6 @@ class EqualizerRepositoryTest {
         repo.setTreblePercent(60)
         repo.setOverboostPercent(120)
         repo.setSpeed(2.0f)
-        repo.setBoostSystemVolume(false)
 
         val s = repo.settings.first()
         assertEquals(true, s.enabled)
@@ -38,7 +37,6 @@ class EqualizerRepositoryTest {
         assertEquals(60, s.treblePercent)
         assertEquals(120, s.overboostPercent)
         assertEquals(2.0f, s.speed, 0.001f)
-        assertEquals(false, s.boostSystemVolume)
     }
 
     @Test
@@ -87,6 +85,5 @@ class EqualizerRepositoryTest {
         assertEquals(0, s.treblePercent)
         assertEquals(0, s.overboostPercent)
         assertEquals(1.0f, s.speed, 0.001f)
-        assertEquals(false, s.boostSystemVolume)
     }
 }

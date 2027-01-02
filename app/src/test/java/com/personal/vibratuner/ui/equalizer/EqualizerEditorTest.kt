@@ -3,6 +3,7 @@ package com.personal.vibratuner.ui.equalizer
 import com.personal.vibratuner.audio.eq.EqualizerSettings
 import com.personal.vibratuner.data.local.datastore.EqualizerSettingsStore
 import com.personal.vibratuner.data.repository.EqualizerRepository
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.TestScope
@@ -16,6 +17,7 @@ import org.junit.Test
  * немедленная запись в конце жеста, сброс, пресеты и переключатели.
  * Используется фейковое хранилище и виртуальное время, Robolectric не нужен.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class EqualizerEditorTest {
 
     private class RecordingStore(
@@ -39,6 +41,33 @@ class EqualizerEditorTest {
             scope = backgroundScope,
             debounceMillis = 100L
         )
+
+    @Test
+    fun echoDelayFollowsPresetAndMasterSwitchAndResetsToOff() = runTest {
+        val store = RecordingStore(EqualizerSettings(enabled = true))
+        val editor = newEditor(store)
+        testScheduler.runCurrent()
+        editor.selectPreset(EqualizerPreset.ECHO)
+        testScheduler.runCurrent()
+        assertEquals(100, store.state.value.activeEchoDelayMs)
+        assertEquals(EqualizerPreset.ECHO, EqualizerPreset.of(editor.settings.value))
+        editor.setEnabled(false)
+        testScheduler.runCurrent()
+        assertEquals(0, store.state.value.activeEchoDelayMs)
+        editor.setEnabled(true)
+        testScheduler.runCurrent()
+        assertEquals(100, store.state.value.activeEchoDelayMs)
+        editor.selectPreset(EqualizerPreset.BASS)
+        testScheduler.runCurrent()
+        assertEquals(0, store.state.value.echoDelayMs)
+        assertEquals(EqualizerPreset.BASS, EqualizerPreset.of(editor.settings.value))
+        editor.onSliderChanged(EqualizerControl.ECHO_DELAY, 300f)
+        editor.reset(EqualizerControl.ECHO_DELAY)
+        testScheduler.advanceUntilIdle()
+        testScheduler.runCurrent()
+        assertEquals(0, store.state.value.echoDelayMs)
+        assertEquals(EqualizerPreset.BASS, EqualizerPreset.of(editor.settings.value))
+    }
 
     @Test
     fun initialSettingsComeFromRepository() = runTest {
@@ -155,12 +184,11 @@ class EqualizerEditorTest {
     }
 
     @Test
-    fun presetChangesOnlyToneValuesAndLeavesSpeedAndSwitches() = runTest {
+    fun presetChangesOnlyToneAndEchoAndLeavesSpeedAndSwitches() = runTest {
         val store = RecordingStore(
             EqualizerSettings(
                 enabled = true,
-                speed = 2.5f,
-                boostSystemVolume = false
+                speed = 2.5f
             )
         )
         val editor = newEditor(store)
@@ -168,15 +196,16 @@ class EqualizerEditorTest {
 
         editor.selectPreset(EqualizerPreset.BASS)
         assertEquals("Значения видны сразу", 70, editor.settings.value.bassPercent)
+        assertEquals(-80, editor.settings.value.treblePercent)
 
         testScheduler.runCurrent()
 
         val saved = store.state.value
         assertEquals(70, saved.bassPercent)
-        assertEquals(0, saved.treblePercent)
+        assertEquals(-80, saved.treblePercent)
         assertEquals(0, saved.overboostPercent)
+        assertEquals(0, saved.echoDelayMs)
         assertEquals(2.5f, saved.speed, 0.0001f)
-        assertEquals(false, saved.boostSystemVolume)
         assertEquals(true, saved.enabled)
         assertEquals(EqualizerPreset.BASS, EqualizerPreset.of(editor.settings.value))
     }
@@ -191,10 +220,6 @@ class EqualizerEditorTest {
         assertTrue(editor.settings.value.enabled)
         testScheduler.runCurrent()
         assertEquals(true, store.state.value.enabled)
-
-        editor.setBoostSystemVolume(false)
-        testScheduler.runCurrent()
-        assertEquals(false, store.state.value.boostSystemVolume)
     }
 
     @Test
@@ -232,5 +257,22 @@ class EqualizerEditorTest {
 
         assertEquals(30, editor.settings.value.bassPercent)
         assertEquals(0, editor.settings.value.treblePercent)
+    }
+
+    @Test
+    fun switchingSlidersBeforeDebouncePersistsBothControls() = runTest {
+        val store = RecordingStore(EqualizerSettings(enabled = true))
+        val editor = newEditor(store)
+        testScheduler.runCurrent()
+
+        editor.onSliderChanged(EqualizerControl.BASS, 40f)
+        editor.onSliderChanged(EqualizerControl.TREBLE, 60f)
+        editor.onSliderChangeFinished()
+        testScheduler.runCurrent()
+
+        assertEquals(40, store.state.value.bassPercent)
+        assertEquals(60, store.state.value.treblePercent)
+        assertEquals(40, editor.settings.value.bassPercent)
+        assertEquals(60, editor.settings.value.treblePercent)
     }
 }

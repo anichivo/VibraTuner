@@ -111,16 +111,16 @@ class EqualizerFormatTest {
     }
 
     @Test
-    fun screenStateMatchesPresetWithoutCut() {
+    fun screenStateMatchesBassPresetWithTrebleCut() {
         val state = equalizerScreenState(
-            EqualizerSettings(enabled = true, bassPercent = 70),
+            EqualizerSettings(enabled = true, bassPercent = 70, treblePercent = -80),
             hardwareRange,
             dbUnit,
             ru
         )
 
         assertEquals(EqualizerPreset.BASS, state.selectedPreset)
-        assertEquals("0 дБ", state.trebleLabel)
+        assertEquals("-12 дБ", state.trebleLabel)
     }
 
     @Test

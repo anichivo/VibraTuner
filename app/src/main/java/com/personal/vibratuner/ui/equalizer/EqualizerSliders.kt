@@ -1,5 +1,6 @@
 package com.personal.vibratuner.ui.equalizer
 
+import androidx.compose.runtime.Immutable
 import com.personal.vibratuner.audio.eq.EqualizerMath
 import com.personal.vibratuner.audio.eq.EqualizerSettings
 import kotlin.math.abs
@@ -66,10 +67,13 @@ object SliderSnap {
  * Описание слайдера: допустимый диапазон и круглые значения-риски.
  * Позиции рисок заранее пересчитаны в доли дорожки.
  */
+@Immutable
 data class EqualizerSliderSpec(
     val range: ClosedFloatingPointRange<Float>,
-    val ticks: List<Float>
+    val ticks: List<Float>,
+    val neutral: Float = range.start
 ) {
+    val neutralFraction = (neutral - range.start) / (range.endInclusive - range.start)
     val tickFractions: List<Float> = SliderSnap.fractions(ticks, range)
 
     /** Значение с привязкой к рискам — единственный путь из UI в настройки. */
@@ -92,6 +96,9 @@ object EqualizerSliders {
     /** Шаг рисок усиления: 0, 100, 200, 300, 400, 500 %. */
     const val OVERBOOST_TICK_STEP_PERCENT = 100f
 
+    /** Шаг рисок задержки эха: 0, 250, 500, 750, 1000 мс (5 отметок). */
+    const val ECHO_DELAY_TICK_STEP_MS = 250f
+
     /**
      * Симметричный диапазон тембра: 0 — нейтраль в центре, отрицательная
      * половина — срез до аппаратного минимума, положительная — подъём до
@@ -105,12 +112,14 @@ object EqualizerSliders {
 
     val BASS = EqualizerSliderSpec(
         range = toneRange,
-        ticks = SliderSnap.evenlySpacedTicks(toneRange, TONE_TICK_STEP_PERCENT)
+        ticks = SliderSnap.evenlySpacedTicks(toneRange, TONE_TICK_STEP_PERCENT),
+        neutral = EqualizerSettings.TONE_NEUTRAL_PERCENT.toFloat()
     )
 
     val TREBLE = EqualizerSliderSpec(
         range = toneRange,
-        ticks = SliderSnap.evenlySpacedTicks(toneRange, TONE_TICK_STEP_PERCENT)
+        ticks = SliderSnap.evenlySpacedTicks(toneRange, TONE_TICK_STEP_PERCENT),
+        neutral = EqualizerSettings.TONE_NEUTRAL_PERCENT.toFloat()
     )
 
     val OVERBOOST = EqualizerSliderSpec(
@@ -118,9 +127,19 @@ object EqualizerSliders {
         ticks = SliderSnap.evenlySpacedTicks(overboostRange, OVERBOOST_TICK_STEP_PERCENT)
     )
 
+    private val echoDelayRange =
+        EqualizerSettings.ECHO_DELAY_MIN_MS.toFloat()..EqualizerSettings.ECHO_DELAY_MAX_MS.toFloat()
+
+    /** Ноль выключает эхо. Остальные отметки идут через 250 мс (всего 5 точек). */
+    val ECHO_DELAY = EqualizerSliderSpec(
+        range = echoDelayRange,
+        ticks = SliderSnap.evenlySpacedTicks(echoDelayRange, ECHO_DELAY_TICK_STEP_MS)
+    )
+
     /** Слайдер скорости живёт в позиции 0..1 логарифмической шкалы EqualizerMath. */
     val SPEED = EqualizerSliderSpec(
         range = 0f..1f,
-        ticks = SPEED_VALUES.map { speed -> EqualizerMath.sliderFromSpeed(speed) }
+        ticks = SPEED_VALUES.map { speed -> EqualizerMath.sliderFromSpeed(speed) },
+        neutral = EqualizerMath.sliderFromSpeed(EqualizerSettings.DEFAULT_SPEED)
     )
 }

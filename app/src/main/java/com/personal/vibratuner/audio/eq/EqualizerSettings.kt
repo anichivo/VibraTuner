@@ -11,8 +11,8 @@ package com.personal.vibratuner.audio.eq
  * аппаратный максимум, а не захардкоженные -15/+15 дБ. Прежние сохранённые
  * значения 0..100 читаются без миграции: смысл положительных значений тот же.
  *
- * [enabled] = false означает, что НИЧЕГО не применяется (без эффектов, скорость
- * 1.0, системная громкость не трогается), но сохранённые значения не теряются.
+ * [enabled] управляет эффектами и подъёмом при ручном запуске музыки.
+ * У сеансов и микрозвуков свой переключатель [scheduledFromMax].
  */
 data class EqualizerSettings(
     val enabled: Boolean = false,
@@ -20,8 +20,11 @@ data class EqualizerSettings(
     val treblePercent: Int = TONE_NEUTRAL_PERCENT,
     val overboostPercent: Int = 0,
     val speed: Float = DEFAULT_SPEED,
-    val boostSystemVolume: Boolean = false
+    val echoDelayMs: Int = DEFAULT_ECHO_DELAY_MS,
+    val scheduledFromMax: Boolean = true
 ) {
+    val activeEchoDelayMs: Int get() = if (enabled) echoDelayMs else 0
+
     companion object {
         // Все пределы живут ЗДЕСЬ и только здесь (см. equalizer_spec).
         /** Нейтральное положение регуляторов тембра (0 дБ). */
@@ -42,6 +45,9 @@ data class EqualizerSettings(
         const val SPEED_MIN = 0.25f
         const val SPEED_MAX = 4.0f
         const val DEFAULT_SPEED = 1.0f
+        const val ECHO_DELAY_MIN_MS = 0
+        const val ECHO_DELAY_MAX_MS = 1000
+        const val DEFAULT_ECHO_DELAY_MS = ECHO_DELAY_MIN_MS
 
         /** Значения по умолчанию (эквалайзер выключен). */
         val DEFAULT = EqualizerSettings()
@@ -56,7 +62,8 @@ data class EqualizerSettings(
             treblePercent: Int = TONE_NEUTRAL_PERCENT,
             overboostPercent: Int = 0,
             speed: Float = DEFAULT_SPEED,
-            boostSystemVolume: Boolean = false
+            scheduledFromMax: Boolean = true,
+            echoDelayMs: Int = DEFAULT_ECHO_DELAY_MS
         ): EqualizerSettings = EqualizerSettings(
             enabled = enabled,
             bassPercent = bassPercent.coerceIn(TONE_MIN_PERCENT, TONE_MAX_PERCENT),
@@ -66,7 +73,8 @@ data class EqualizerSettings(
                 OVERBOOST_MAX_PERCENT
             ),
             speed = if (speed.isNaN()) DEFAULT_SPEED else speed.coerceIn(SPEED_MIN, SPEED_MAX),
-            boostSystemVolume = boostSystemVolume
+            scheduledFromMax = scheduledFromMax,
+            echoDelayMs = echoDelayMs.coerceIn(ECHO_DELAY_MIN_MS, ECHO_DELAY_MAX_MS)
         )
 
         /** Санитизированная копия существующего объекта. */
@@ -76,7 +84,8 @@ data class EqualizerSettings(
             treblePercent = settings.treblePercent,
             overboostPercent = settings.overboostPercent,
             speed = settings.speed,
-            boostSystemVolume = settings.boostSystemVolume
+            scheduledFromMax = settings.scheduledFromMax,
+            echoDelayMs = settings.echoDelayMs
         )
     }
 }

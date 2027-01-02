@@ -83,7 +83,7 @@ object EqualizerMath {
     /**
      * Уровни частотных полос в миллибелах для [bandCenterFreqsMilliHz].
      *
-     * Бас — низкочастотная полка: полный уровень до ~250 Гц, линейный спад до 0
+     * Бас — низкочастотная полка: полный уровень до ~250 Гц, плавный спад до 0
      * к ~1 кГц; ВЧ — высокочастотная полка: 0 до ~1 кГц, полный уровень от
      * ~4 кГц. Середина не затрагивается. Знак [bassPercent]/[treblePercent]
      * задаёт направление: отрицательные значения СРЕЗАЮТ полку, положительные
@@ -104,30 +104,22 @@ object EqualizerMath {
         val levels = IntArray(bandCenterFreqsMilliHz.size)
         for (i in bandCenterFreqsMilliHz.indices) {
             val freqHz = bandCenterFreqsMilliHz[i] / 1000.0
-            val raw = bassOffset * bassCurve(freqHz) + trebleOffset * trebleCurve(freqHz)
+            val raw = when {
+                freqHz <= 0.0 -> 0.0
+                freqHz < MID_HZ -> bassOffset * shelfWeight(MID_HZ / freqHz)
+                else -> trebleOffset * shelfWeight(freqHz / MID_HZ)
+            }
             levels[i] = raw.roundToInt().coerceIn(minLevel, maxLevel)
         }
         return levels
     }
 
-    // --- Кривые (линейная интерполяция по частоте в герцах) ---
+    private const val MID_HZ = 1000.0
 
-    private const val BASS_BOOST_FULL_HZ = 250.0
-    private const val BASS_BOOST_ZERO_HZ = 1000.0
-    private const val TREBLE_ZERO_HZ = 1000.0
-    private const val TREBLE_FULL_HZ = 4000.0
-
-    /** 1.0 на 250 Гц и ниже, линейный спад до 0 к 1000 Гц. */
-    private fun bassCurve(freqHz: Double): Double = when {
-        freqHz <= BASS_BOOST_FULL_HZ -> 1.0
-        freqHz >= BASS_BOOST_ZERO_HZ -> 0.0
-        else -> (BASS_BOOST_ZERO_HZ - freqHz) / (BASS_BOOST_ZERO_HZ - BASS_BOOST_FULL_HZ)
-    }
-
-    /** 0 на 1000 Гц и ниже, линейный подъём до 1.0 к 4000 Гц. */
-    private fun trebleCurve(freqHz: Double): Double = when {
-        freqHz <= TREBLE_ZERO_HZ -> 0.0
-        freqHz >= TREBLE_FULL_HZ -> 1.0
-        else -> (freqHz - TREBLE_ZERO_HZ) / (TREBLE_FULL_HZ - TREBLE_ZERO_HZ)
+    // Две октавы от 1 кГц в обе стороны. Плавные края сохраняют середину
+    // на устройствах с полосой 910 Гц и почти полный уровень на 3,6 кГц.
+    private fun shelfWeight(ratio: Double): Double {
+        val t = (log2(ratio) / 2.0).coerceIn(0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
     }
 }

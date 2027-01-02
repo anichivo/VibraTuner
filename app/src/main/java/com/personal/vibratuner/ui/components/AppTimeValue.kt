@@ -6,16 +6,18 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import com.personal.vibratuner.R
 import com.personal.vibratuner.theme.AppTheme
 import java.util.Locale
@@ -47,18 +49,20 @@ fun AppTimeValue(
         stringResource(R.string.time_value_with_prefix_content_desc, prefix, formatted)
     }
 
+    val shape = RoundedCornerShape(dimens.radiusMd)
     Surface(
         modifier = modifier
             .defaultMinSize(minHeight = dimens.minTouchTarget)
+            .clip(shape)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = description },
-        shape = RoundedCornerShape(dimens.radiusMd),
+        shape = shape,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         border = BorderStroke(dimens.cardBorderWidth, MaterialTheme.colorScheme.outline)
     ) {
         Column(
             modifier = Modifier.padding(
-                horizontal = dimens.spacingMd,
+                horizontal = dimens.spacingSm,
                 vertical = dimens.spacingSm
             )
         ) {
@@ -69,15 +73,20 @@ fun AppTimeValue(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            Text(
+            val type = MaterialTheme.typography
+            BasicText(
                 text = formatted,
-                style = MaterialTheme.typography.displaySmall,
-                fontWeight = FontWeight.Bold,
-                color = if (enabled) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                }
+                maxLines = 1,
+                softWrap = false,
+                autoSize = TextAutoSize.StepBased(
+                    minFontSize = type.labelSmall.fontSize,
+                    maxFontSize = type.headlineMedium.fontSize
+                ),
+                style = type.headlineMedium.copy(
+                    fontFeatureSettings = "tnum",
+                    color = if (enabled) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant
+                )
             )
         }
     }

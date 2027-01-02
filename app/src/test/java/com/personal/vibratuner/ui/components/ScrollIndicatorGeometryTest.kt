@@ -46,6 +46,8 @@ class ScrollIndicatorGeometryTest {
         // Короткий список, последний ряд обрезан на 8 px (< minOverflow):
         // почти неподвижный бегунок не показываем.
         assertNull(thumb(total = 4, visible = 4, contentEnd = 308f, minOverflow = 24f))
+        // Даже при нулевом minOverflow отсутствие переполнения не даёт деления на ноль.
+        assertNull(thumb(total = 4, visible = 4, viewport = 300f, contentEnd = 300f, minOverflow = 0f))
     }
 
     @Test

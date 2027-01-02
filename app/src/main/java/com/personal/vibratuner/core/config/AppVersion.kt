@@ -1,6 +1,7 @@
 package com.personal.vibratuner.core.config
 
 import android.content.Context
+import com.personal.vibratuner.core.platform.PlatformCompat
 
 /**
  * Установленная версия приложения из `PackageManager` (`versionName` из
@@ -16,9 +17,6 @@ import android.content.Context
  */
 object AppVersion {
 
-    @Suppress("DEPRECATION")
     fun currentName(context: Context): String? =
-        runCatching {
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull()
+        PlatformCompat.packageVersionName(context)
 }

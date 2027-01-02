@@ -5,11 +5,13 @@ package com.personal.vibratuner.audio.eq
  * воспроизведения (сервиса) и НЕ создаёт собственный путь воспроизведения:
  * только подключает эффекты и скорость к уже существующим плеерам.
  *
- * Управляет КАЖДЫМ плеером координатора (музыка и все микрозвуки):
- * [attach] подключает эффекты/скорость до первого play, [apply] переприменяет
- * настройки на уже играющих звуках, [detach]/[releaseAll] симметрично
- * освобождают эффекты. При `enabled = false` ничего не применяется (эффекты
- * освобождаются, скорость сбрасывается в 1x), но сохранённые значения не теряются.
+ * Управляет только музыкальным плеером координатора (микрозвуки идут без обработки
+ * эквалайзера): [attach] подключает эффекты/скорость до первого play, [apply]
+ * переприменяет настройки на уже играющем звуке, [setBypassed] временно отключает
+ * обработку (например, при предпрослушивании микрозвука в основном плеере),
+ * [detach]/[releaseAll] симметрично освобождают эффекты. При `enabled = false`
+ * ничего не применяется (эффекты освобождаются, скорость сбрасывается в 1x),
+ * но сохранённые значения не теряются.
  *
  * Каждый эффект создаётся и применяется в собственном try/catch: сбой одного
  * эффекта логируется и пропускается, остальные продолжают работать. Из движка
@@ -20,11 +22,13 @@ class EqualizerEngine(
     private val log: (String) -> Unit
 ) {
     private var settings: EqualizerSettings = EqualizerSettings.DEFAULT
+    private var bypassed: Boolean = false
     private val players = mutableListOf<PlayerState>()
 
     private class PlayerState(
         val player: EqualizerPlayer,
         val listener: AudioSessionIdListener,
+        val setEchoDelayMs: ((Int) -> Unit)?,
         var effects: PlayerEffects? = null
     ) {
         fun releaseEffects() {
@@ -45,11 +49,11 @@ class EqualizerEngine(
         }
     }
 
-    /** Подключает плеер и сразу применяет ТЕКУЩИЕ настройки (до первого play). */
-    fun attach(player: EqualizerPlayer) {
+    /** Применяет настройки до первого play. Эхо подключается только к плееру треков. */
+    fun attach(player: EqualizerPlayer, setEchoDelayMs: ((Int) -> Unit)? = null) {
         if (players.any { it.player === player }) return
         val listener = AudioSessionIdListener { id -> onSessionIdChanged(player, id) }
-        val state = PlayerState(player, listener)
+        val state = PlayerState(player, listener, setEchoDelayMs)
         players.add(state)
         try {
             player.addAudioSessionIdListener(listener)
@@ -63,6 +67,7 @@ class EqualizerEngine(
     fun detach(player: EqualizerPlayer) {
         val state = players.firstOrNull { it.player === player } ?: return
         players.remove(state)
+        applyEcho(state, 0)
         try {
             player.removeAudioSessionIdListener(state.listener)
         } catch (e: Exception) {
@@ -74,6 +79,13 @@ class EqualizerEngine(
     /** Переприменяет настройки на всех подключённых плеерах (в т.ч. переключатель ON/OFF). */
     fun apply(settings: EqualizerSettings) {
         this.settings = EqualizerSettings.sanitize(settings)
+        players.toList().forEach { applyTo(it) }
+    }
+
+    /** Временно отключает обработку (например, для предпрослушивания микрозвука). */
+    fun setBypassed(bypassed: Boolean) {
+        if (this.bypassed == bypassed) return
+        this.bypassed = bypassed
         players.toList().forEach { applyTo(it) }
     }
 
@@ -91,9 +103,20 @@ class EqualizerEngine(
         applyTo(state)
     }
 
+    private fun applyEcho(state: PlayerState, delayMs: Int) {
+        try {
+            state.setEchoDelayMs?.invoke(delayMs)
+        } catch (e: Exception) {
+            log("Не удалось применить эхо: ${e.message}")
+        }
+    }
+
     private fun applyTo(state: PlayerState) {
         val s = settings
-        val speed = if (s.enabled) s.speed else 1.0f
+        val active = s.enabled && !bypassed
+        // Программная обработка работает и до назначения audioSessionId.
+        applyEcho(state, if (active) s.activeEchoDelayMs else 0)
+        val speed = if (active) s.speed else 1.0f
         try {
             state.player.setPlaybackParameters(speed, speed)
         } catch (e: Exception) {
@@ -103,7 +126,7 @@ class EqualizerEngine(
         // или detach из колбэка): для отсоединённого плеера эффекты не создаём.
         if (!isAttached(state)) return
 
-        if (!s.enabled) {
+        if (!active) {
             state.releaseEffects()
             return
         }
@@ -157,10 +180,12 @@ class EqualizerEngine(
         try {
             val range = eq.bandLevelRangeMillibels()
             EqualizerBandRange.publish(range)
-            val active = s.bassPercent != EqualizerSettings.TONE_NEUTRAL_PERCENT ||
-                s.treblePercent != EqualizerSettings.TONE_NEUTRAL_PERCENT
+            val bandCount = eq.numberOfBands
+            val active = bandCount > 0 &&
+                (s.bassPercent != EqualizerSettings.TONE_NEUTRAL_PERCENT ||
+                    s.treblePercent != EqualizerSettings.TONE_NEUTRAL_PERCENT)
             if (active) {
-                val centers = IntArray(eq.numberOfBands) { eq.centerFreqMilliHz(it) }
+                val centers = IntArray(bandCount) { eq.centerFreqMilliHz(it) }
                 val levels = EqualizerMath.bandLevelsMillibels(
                     bassPercent = s.bassPercent,
                     treblePercent = s.treblePercent,
@@ -168,7 +193,7 @@ class EqualizerEngine(
                     minLevel = range.first,
                     maxLevel = range.last
                 )
-                for (band in 0 until eq.numberOfBands) {
+                for (band in 0 until bandCount) {
                     eq.setBandLevel(band, levels[band])
                 }
                 eq.setEnabled(true)

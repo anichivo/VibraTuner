@@ -1,9 +1,11 @@
 package com.personal.vibratuner.ui.components
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import com.personal.vibratuner.R
+import com.personal.vibratuner.data.local.db.PlaylistEntity
 
 /**
  * Контекст строки трека: от него зависит набор пунктов ЕДИНОГО меню «⋮».
@@ -14,6 +16,7 @@ import com.personal.vibratuner.R
  * - [InPlaylist] — трек внутри локального плейлиста: добавить, переместить,
  *   удалить из плейлиста. «Переместить в…» существует ТОЛЬКО здесь.
  */
+@Immutable
 sealed interface TrackRowContext {
     data object Library : TrackRowContext
     data object Catalog : TrackRowContext
@@ -22,6 +25,7 @@ sealed interface TrackRowContext {
 
 /** Действие строки трека, не зависящее от текста: подписи берутся из strings.xml. */
 enum class TrackRowAction {
+    EDIT_GENERATED,
     ADD_TO_PLAYLIST,
     MOVE_TO_PLAYLIST,
     DOWNLOAD_TRACK,
@@ -54,14 +58,18 @@ private val CATALOG_ACTIONS = listOf(TrackRowAction.ADD_TO_PLAYLIST)
  */
 fun trackRowActions(
     context: TrackRowContext,
-    downloadStatus: TrackDownloadStatus = TrackDownloadStatus.Unavailable
+    downloadStatus: TrackDownloadStatus = TrackDownloadStatus.Unavailable,
+    generated: Boolean = false
 ): List<TrackRowAction> = buildList {
+    val autoPlaylist = context is TrackRowContext.InPlaylist &&
+        context.playlistId == PlaylistEntity.GENERATED_PLAYLIST_ID
+    if (generated) add(TrackRowAction.EDIT_GENERATED)
     when (context) {
         TrackRowContext.Library -> add(TrackRowAction.ADD_TO_PLAYLIST)
         TrackRowContext.Catalog -> addAll(CATALOG_ACTIONS)
         is TrackRowContext.InPlaylist -> {
             add(TrackRowAction.ADD_TO_PLAYLIST)
-            add(TrackRowAction.MOVE_TO_PLAYLIST)
+            if (!autoPlaylist) add(TrackRowAction.MOVE_TO_PLAYLIST)
         }
     }
     // «Скачать» относится к каталогу/плейлисту; в «Моей коллекции» его нет.
@@ -72,7 +80,7 @@ fun trackRowActions(
     }
     when (context) {
         TrackRowContext.Library -> add(TrackRowAction.DELETE_TRACK)
-        is TrackRowContext.InPlaylist -> add(TrackRowAction.REMOVE_FROM_PLAYLIST)
+        is TrackRowContext.InPlaylist -> if (!autoPlaylist) add(TrackRowAction.REMOVE_FROM_PLAYLIST)
         TrackRowContext.Catalog -> Unit
     }
     // Part 3, задача 1: «Удалить из памяти» — ТОЛЬКО для реально скачанного
@@ -96,26 +104,25 @@ fun TrackRowMenu(
     onAction: (TrackRowAction) -> Unit,
     modifier: Modifier = Modifier,
     /** Stage 2: состояние отдельной загрузки; по нему — подпись и доступность. */
-    downloadStatus: TrackDownloadStatus = TrackDownloadStatus.Unavailable
+    downloadStatus: TrackDownloadStatus = TrackDownloadStatus.Unavailable,
+    generated: Boolean = false
 ) {
-    val items = trackRowActions(context, downloadStatus).map { action ->
-        if (action == TrackRowAction.DOWNLOAD_TRACK) {
-            AppMenuItem(
-                label = stringResource(downloadStatus.menuLabelRes()),
-                enabled = downloadStatus == TrackDownloadStatus.Available,
-                onClick = { onAction(action) }
-            )
-        } else {
-            AppMenuItem(
-                label = stringResource(action.labelRes()),
-                onClick = { onAction(action) }
-            )
-        }
-    }
     AppOverflowMenuButton(
-        items = items,
         modifier = modifier,
-        contentDescription = stringResource(R.string.action_track_menu)
+        contentDescription = stringResource(R.string.action_track_menu),
+        itemsProvider = {
+            trackRowActions(context, downloadStatus, generated).map { action ->
+                val download = action == TrackRowAction.DOWNLOAD_TRACK
+                AppMenuItem(
+                    label = stringResource(if (download) downloadStatus.menuLabelRes() else action.labelRes()),
+                    destructive = action == TrackRowAction.DELETE_TRACK ||
+                        action == TrackRowAction.DELETE_DOWNLOADED ||
+                        action == TrackRowAction.REMOVE_FROM_PLAYLIST,
+                    enabled = !download || downloadStatus == TrackDownloadStatus.Available,
+                    onClick = { onAction(action) }
+                )
+            }
+        }
     )
 }
 
@@ -126,6 +133,7 @@ private fun TrackDownloadStatus.menuLabelRes(): Int = when (this) {
 }
 
 private fun TrackRowAction.labelRes(): Int = when (this) {
+    TrackRowAction.EDIT_GENERATED -> R.string.generator_edit
     TrackRowAction.ADD_TO_PLAYLIST -> R.string.track_menu_add_to_playlist
     TrackRowAction.MOVE_TO_PLAYLIST -> R.string.track_menu_move_to_playlist
     TrackRowAction.DOWNLOAD_TRACK -> R.string.track_download_action

@@ -119,4 +119,53 @@ class AlarmCalculatorTest {
         assertTrue(AlarmCalculator.parseDaysOfWeek("").isEmpty())
         assertTrue(AlarmCalculator.parseDaysOfWeek("   ").isEmpty())
     }
+
+    @Test
+    fun dstFallBackOverlap_secondPassSchedulesStrictlyInFuture() {
+        val berlin = ZoneId.of("Europe/Berlin")
+        // 2026-10-25 — перевод часов назад: 02:00..02:59 проходит дважды (+02:00 и +01:00).
+        val secondPass0215 = LocalDateTime.of(2026, 10, 25, 2, 15)
+            .atZone(berlin)
+            .withLaterOffsetAtOverlap()
+            .toInstant()
+            .toEpochMilli()
+
+        val trigger = AlarmCalculator.calculateNextTriggerMillis(
+            hour = 2,
+            minute = 30,
+            daysOfWeek = emptySet(),
+            nowMillis = secondPass0215,
+            zoneId = berlin
+        )
+
+        val expected = LocalDateTime.of(2026, 10, 25, 2, 30)
+            .atZone(berlin)
+            .withLaterOffsetAtOverlap()
+            .toInstant()
+            .toEpochMilli()
+
+        assertTrue("Триггер обязан быть строго в будущем", trigger > secondPass0215)
+        assertEquals(expected, trigger)
+        assertEquals(15 * 60 * 1000L, trigger - secondPass0215)
+    }
+
+    @Test
+    fun dstSpringForwardGap_schedulesStrictlyInFuture() {
+        val berlin = ZoneId.of("Europe/Berlin")
+        // 2026-03-29 — перевод часов вперёд: 02:00..02:59 пропускается.
+        val beforeGap = LocalDateTime.of(2026, 3, 29, 1, 30)
+            .atZone(berlin)
+            .toInstant()
+            .toEpochMilli()
+
+        val trigger = AlarmCalculator.calculateNextTriggerMillis(
+            hour = 2,
+            minute = 30,
+            daysOfWeek = emptySet(),
+            nowMillis = beforeGap,
+            zoneId = berlin
+        )
+
+        assertTrue("Триггер обязан быть строго в будущем", trigger > beforeGap)
+    }
 }

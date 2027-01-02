@@ -25,11 +25,15 @@ class FolderImportSyncTest {
 
     private class FakeScanner(
         var permission: Boolean = true,
+        var permissionFailure: Throwable? = null,
         var tracks: List<TrackEntity> = emptyList(),
         var failure: Throwable? = null
     ) : SavedFolderScanner {
         var scans = 0
-        override fun hasReadPermission(treeUri: String): Boolean = permission
+        override fun hasReadPermission(treeUri: String): Boolean {
+            permissionFailure?.let { throw it }
+            return permission
+        }
         override fun scan(treeUri: String): List<TrackEntity> {
             failure?.let { throw it }
             scans++
@@ -180,6 +184,26 @@ class FolderImportSyncTest {
     }
 
     @Test
+    fun slowScanDoesNotTriggerAnotherPassImmediately() = runTest {
+        var now = 0L
+        val scanner = FakeScanner()
+        val sync = FolderImportSync(
+            savedFolder = FakeFolderStore("content://tree/folder"),
+            scanner = scanner,
+            inserter = object : NewTrackInserter {
+                override suspend fun insertNew(tracks: List<TrackEntity>): TrackInsertResult? {
+                    now += 5_000_000_000L
+                    return null
+                }
+            },
+            nowNanos = { now }
+        )
+        assertEquals(FolderScanOutcome.Unchanged, sync.scanSaved("foreground"))
+        assertEquals(FolderScanOutcome.Throttled, sync.scanSaved("library"))
+        assertEquals(1, scanner.scans)
+    }
+
+    @Test
     fun userFolderImportMarksScanSoNoImmediateRescan() = runTest {
         val store = FakeFolderStore(null)
         val scanner = FakeScanner()
@@ -202,5 +226,19 @@ class FolderImportSyncTest {
         assertEquals(FolderScanOutcome.Throttled, sync.scanSaved("library_screen"))
         assertEquals(0, scanner.scans)
         assertTrue(store.saveCalls >= 1)
+    }
+
+    @Test
+    fun transientPermissionCheckExceptionKeepsSavedFolder() = runTest {
+        val folder = "content://tree/folder"
+        val store = FakeFolderStore(folder)
+        val scanner = FakeScanner(permissionFailure = IllegalStateException("binder busy"))
+        val inserter = FakeInserter(added = 1)
+        val sync = sync(store, scanner, inserter)
+
+        assertEquals(FolderScanOutcome.Failed, sync.scanSaved("test"))
+        assertEquals(folder, store.folder)
+        assertNull(sync.event.value)
+        assertEquals(0, scanner.scans)
     }
 }

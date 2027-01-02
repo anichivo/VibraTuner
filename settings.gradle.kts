@@ -30,4 +30,4 @@ plugins {
 }
 
 rootProject.name = "VibraTuner"
-include(":app")
+include(":app", ":youtube-plugin")

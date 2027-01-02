@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -28,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -38,43 +41,27 @@ import com.personal.vibratuner.R
 import com.personal.vibratuner.data.remote.AuthorManifestPlaylist
 import com.personal.vibratuner.theme.AppTheme
 import com.personal.vibratuner.ui.components.AppOutlinedButton
+import com.personal.vibratuner.ui.components.MusicPageHeader
 import com.personal.vibratuner.ui.components.PlaylistCardIcon
 import com.personal.vibratuner.ui.components.PlaylistCardIconKind
 import java.io.File
 
 /**
- * Блок «От автора» вкладки «Каталог» (этап 4): сетевые плейлисты только для
- * чтения. Карточка открывает существующий экран плейлиста в режиме readOnly
- * (маршрут задаёт `MainScreenLayout`), кнопка добавляет копию в библиотеку —
- * ровно один раз: признак «Добавлено» приходит из БД (`playlists.catalogId`).
- *
- * Stage 3: на карточке рисуется PNG-иконка каталога из кеша
- * (`PlaylistIconCache.files`), а без скачанного файла — нейтральная запасная.
+ * Ленивые элементы вкладки «Каталог» («От автора»): каждая карточка плейлиста
+ * является отдельным элементом `LazyColumn`, поэтому вне видимой области
+ * карточки не компонуются и не тормозят переключение вкладки.
  */
-@Composable
-fun AuthorPlaylistsSection(
+fun LazyListScope.authorPlaylistsItems(
     state: AuthorPlaylistsUiState,
     addedPlaylistIds: Set<String>,
     iconFiles: Map<String, File>,
     onRefresh: () -> Unit,
     onOpenPlaylist: (AuthorManifestPlaylist) -> Unit,
-    onAddPlaylist: (AuthorManifestPlaylist) -> Unit,
-    modifier: Modifier = Modifier
+    onAddPlaylist: (AuthorManifestPlaylist) -> Unit
 ) {
-    val dimens = AppTheme.dimens
-    val loadingDescription = stringResource(R.string.author_loading)
-
-    Column(modifier = modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = stringResource(R.string.author_section_title),
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.weight(1f)
-            )
+    item(key = "author_section_header", contentType = "author_header") {
+        val dimens = AppTheme.dimens
+        MusicPageHeader(R.string.author_section_title) {
             IconButton(
                 onClick = onRefresh,
                 enabled = !state.isLoading,
@@ -88,10 +75,12 @@ fun AuthorPlaylistsSection(
                 )
             }
         }
+    }
 
-        Spacer(modifier = Modifier.height(dimens.spacingSm))
-
-        if (state.isLoading) {
+    if (state.isLoading) {
+        item(key = "author_loading", contentType = "author_loading") {
+            val dimens = AppTheme.dimens
+            val loadingDescription = stringResource(R.string.author_loading)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.Center
@@ -103,63 +92,70 @@ fun AuthorPlaylistsSection(
                         .semantics { contentDescription = loadingDescription }
                 )
             }
-            Spacer(modifier = Modifier.height(dimens.spacingSm))
         }
+    }
 
-        if (state.loadFailed && !state.isLoading) {
-            // Part 3: ЕДИНЫЙ текст ошибки обновления/скачивания (технические
-            // детали — только в логе). Отдельное описание убрано: оно повторяло
-            // ту же мысль вторым сообщением.
-            Text(
-                text = stringResource(R.string.error_connection_common),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(dimens.spacingSm))
-            AppOutlinedButton(
-                text = stringResource(R.string.author_retry_action),
-                onClick = onRefresh,
-                icon = Icons.Default.Refresh,
-                modifier = Modifier.fillMaxWidth()
-            )
-        } else if (state.hasLoaded) {
-            if (state.cacheHint) {
-                // Обновление не удалось, показаны сохранённые данные.
+    if (state.loadFailed && !state.isLoading) {
+        item(key = "author_error", contentType = "author_error") {
+            val dimens = AppTheme.dimens
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = stringResource(R.string.error_connection_common),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(dimens.spacingSm))
+                AppOutlinedButton(
+                    text = stringResource(R.string.author_retry_action),
+                    onClick = onRefresh,
+                    icon = Icons.Default.Refresh,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    } else if (state.hasLoaded) {
+        if (state.cacheHint) {
+            item(key = "author_cache_hint", contentType = "author_hint") {
                 Text(
                     text = stringResource(R.string.error_connection_common),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(modifier = Modifier.height(dimens.spacingSm))
-            }
-
-            if (state.playlists.isEmpty()) {
-                Text(
-                    text = stringResource(R.string.author_empty_title),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Spacer(modifier = Modifier.height(dimens.spacingXs))
-                Text(
-                    text = stringResource(R.string.author_empty_desc),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            } else {
-                state.playlists.forEach { playlist ->
-                    AuthorPlaylistCard(
-                        playlist = playlist,
-                        isAdded = playlist.id in addedPlaylistIds,
-                        iconFile = playlist.icon?.let(iconFiles::get),
-                        onOpen = { onOpenPlaylist(playlist) },
-                        onAdd = { onAddPlaylist(playlist) }
-                    )
-                    Spacer(modifier = Modifier.height(dimens.spacingSm))
-                }
             }
         }
 
-        Spacer(modifier = Modifier.height(dimens.spacingMd))
+        if (state.playlists.isEmpty()) {
+            item(key = "author_empty", contentType = "author_empty") {
+                val dimens = AppTheme.dimens
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = stringResource(R.string.author_empty_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(modifier = Modifier.height(dimens.spacingXs))
+                    Text(
+                        text = stringResource(R.string.author_empty_desc),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        } else {
+            items(
+                items = state.playlists,
+                key = { it.id },
+                contentType = { "author_playlist_card" }
+            ) { playlist ->
+                AuthorPlaylistCard(
+                    playlist = playlist,
+                    isAdded = playlist.id in addedPlaylistIds,
+                    iconFile = playlist.icon?.let(iconFiles::get),
+                    onOpen = { onOpenPlaylist(playlist) },
+                    onAdd = { onAddPlaylist(playlist) }
+                )
+            }
+        }
     }
 }
 
@@ -174,11 +170,13 @@ private fun AuthorPlaylistCard(
 ) {
     val dimens = AppTheme.dimens
 
+    val cardShape = RoundedCornerShape(dimens.radiusMd)
     Surface(
         modifier = modifier
             .fillMaxWidth()
+            .clip(cardShape)
             .clickable(role = Role.Button, onClick = onOpen),
-        shape = RoundedCornerShape(dimens.radiusMd),
+        shape = cardShape,
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(dimens.cardBorderWidth, MaterialTheme.colorScheme.outline)
     ) {

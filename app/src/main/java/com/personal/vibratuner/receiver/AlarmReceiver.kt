@@ -10,12 +10,15 @@ import com.personal.vibratuner.data.local.alarm.AlarmScheduler
 import com.personal.vibratuner.data.local.db.AlarmEntity
 import com.personal.vibratuner.data.local.db.AlarmSoundSource
 import com.personal.vibratuner.service.SoundPlaybackService
+import com.personal.vibratuner.ui.schedule.AlarmDuration
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Ресивер срабатывания будильника AlarmClock.
+ * Ресивер срабатывания запланированного сеанса (AlarmManager).
  * Запускает Foreground Service СРАЗУ в onReceive (без отложенных корутин),
  * обеспечивая соответствие требованиям Android 12+ по запуску сервисов из фона.
  */
@@ -25,7 +28,7 @@ class AlarmReceiver : BroadcastReceiver() {
         if (intent.action != ACTION_FIRE_ALARM) return
 
         val alarmId = intent.getLongExtra(EXTRA_ALARM_ID, -1L)
-        val durationMinutes = intent.getIntExtra(EXTRA_DURATION_MINUTES, 2)
+        val durationMinutes = intent.getIntExtra(EXTRA_DURATION_MINUTES, AlarmDuration.DEFAULT_MINUTES)
         val trackId = intent.getLongExtra(EXTRA_TRACK_ID, -1L).takeIf { it > 0L }
         val gain = intent.getFloatExtra(EXTRA_GAIN, AlarmEntity.DEFAULT_GAIN)
         val sourceType = intent.getStringExtra(EXTRA_SOURCE_TYPE)
@@ -47,9 +50,9 @@ class AlarmReceiver : BroadcastReceiver() {
         )
 
         // 1. Запуск Foreground Service СРАЗУ, без отложенных корутин
+        val appContext = context.applicationContext
         val serviceIntent = SoundPlaybackService.startAlarmIntent(
-            context = context,
-            alarmId = alarmId,
+            context = appContext,
             durationMinutes = durationMinutes,
             trackId = trackId,
             gain = gain,
@@ -58,7 +61,7 @@ class AlarmReceiver : BroadcastReceiver() {
             shuffle = shuffle,
             catalogPlaylistId = catalogPlaylistId
         )
-        val started = PlatformCompat.startForegroundServiceSafely(context, serviceIntent)
+        val started = PlatformCompat.startForegroundServiceSafely(appContext, serviceIntent)
         if (!started) {
             Log.e(TAG, "Не удалось запустить сервис воспроизведения для будильника id=$alarmId")
         }
@@ -67,12 +70,23 @@ class AlarmReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val db = VibraTunerApplication.instance.database
-                val alarm = db.alarmDao().getAlarmById(alarmId)
-                if (alarm != null && alarm.daysOfWeek.isBlank()) {
-                    db.alarmDao().updateAlarm(alarm.copy(isEnabled = false))
+                val completed = withTimeoutOrNull(RECEIVER_TIMEOUT_MS) {
+                    val db = VibraTunerApplication.instance.database
+                    val alarm = db.alarmDao().getAlarmById(alarmId)
+                    if (alarm != null && alarm.daysOfWeek.isBlank()) {
+                        db.alarmDao().updateAlarm(alarm.copy(isEnabled = false))
+                    }
+                    AlarmScheduler.rescheduleAll(
+                        context = appContext,
+                        reason = "срабатывание будильника id=$alarmId",
+                        minReferenceTimeMs = expectedTriggerMs
+                    )
                 }
-                AlarmScheduler.rescheduleAll(context, reason = "срабатывание будильника id=$alarmId")
+                if (completed == null) {
+                    Log.w(TAG, "Перепланирование после будильника id=$alarmId превысило таймаут")
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Ошибка перепланирования после будильника", e)
             } finally {
@@ -83,6 +97,7 @@ class AlarmReceiver : BroadcastReceiver() {
 
     companion object {
         private const val TAG = "AlarmReceiver"
+        private const val RECEIVER_TIMEOUT_MS = 8_000L
         const val ACTION_FIRE_ALARM = "com.personal.vibratuner.action.FIRE_ALARM"
         const val EXTRA_ALARM_ID = "extra_alarm_id"
         const val EXTRA_DURATION_MINUTES = "extra_duration_minutes"

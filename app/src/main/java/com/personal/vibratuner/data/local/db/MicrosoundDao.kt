@@ -28,7 +28,4 @@ interface MicrosoundDao {
 
     @Delete
     suspend fun deleteMicrosound(entity: MicrosoundEntity)
-
-    @Query("DELETE FROM microsounds WHERE id = :id")
-    suspend fun deleteMicrosoundById(id: Long)
 }

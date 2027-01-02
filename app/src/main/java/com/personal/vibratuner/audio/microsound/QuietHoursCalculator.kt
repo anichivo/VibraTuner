@@ -23,9 +23,9 @@ object QuietHoursCalculator {
         startMinuteOfDay: Int,
         endMinuteOfDay: Int
     ): Boolean {
-        val current = normalizeMinute(minuteOfDay)
-        val start = normalizeMinute(startMinuteOfDay)
-        val end = normalizeMinute(endMinuteOfDay)
+        val current = MicrosoundWindow.normalizeMinute(minuteOfDay)
+        val start = MicrosoundWindow.normalizeMinute(startMinuteOfDay)
+        val end = MicrosoundWindow.normalizeMinute(endMinuteOfDay)
         if (start == end) return false
         return if (start < end) {
             current >= start && current < end
@@ -65,19 +65,34 @@ object QuietHoursCalculator {
         zoneId: ZoneId = ZoneId.systemDefault()
     ): Long {
         val trigger = Instant.ofEpochMilli(triggerEpochMs).atZone(zoneId)
-        var quietEnd = trigger.toLocalDate()
+        val triggerInstant = trigger.toInstant()
+        for (dayOffset in 0L..2L) {
+            val date = trigger.toLocalDate().plusDays(dayOffset)
+            val quietEnd = MicrosoundWindow.nextWallTimeAfter(
+                date = date,
+                hour = settings.endHour,
+                minute = settings.endMinute,
+                afterInstant = triggerInstant,
+                zoneId = zoneId
+            ) ?: continue
+            val epochMs = quietEnd.toEpochMilli()
+            if (!isWithinQuietHours(epochMs, settings, zoneId)) {
+                return epochMs
+            }
+        }
+        return trigger.toLocalDate().plusDays(1)
             .atTime(settings.endHour, settings.endMinute)
             .atZone(zoneId)
-        if (!quietEnd.toInstant().isAfter(trigger.toInstant())) {
-            quietEnd = quietEnd.plusDays(1)
-        }
-        return quietEnd.toInstant().toEpochMilli()
+            .toInstant()
+            .toEpochMilli()
     }
 
     /**
      * Если случайное время срабатывания попало в часы тишины, сдвигает его
      * на конец часов тишины плюс случайный интервал min..max минут.
-     * В остальных случаях возвращает исходное время.
+     * Если большой интервал снова привёл в часы тишины, возвращает ближайший
+     * конец тишины после сдвинутого момента. В остальных случаях возвращает
+     * исходное время.
      */
     fun shiftIfWithinQuietHours(
         triggerEpochMs: Long,
@@ -97,11 +112,11 @@ object QuietHoursCalculator {
             maxMinutes = maxIntervalMinutes,
             random = random
         )
-        return quietEnd + offsetMinutes * 60_000L
-    }
-
-    private fun normalizeMinute(value: Int): Int {
-        val remainder = value % MINUTES_PER_DAY
-        return if (remainder < 0) remainder + MINUTES_PER_DAY else remainder
+        val shifted = quietEnd + offsetMinutes * 60_000L
+        return if (isWithinQuietHours(shifted, settings, zoneId)) {
+            quietEndAfter(shifted, settings, zoneId)
+        } else {
+            shifted
+        }
     }
 }

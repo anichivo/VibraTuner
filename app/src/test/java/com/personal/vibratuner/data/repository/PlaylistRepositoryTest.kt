@@ -10,6 +10,12 @@ import com.personal.vibratuner.data.local.db.PlaylistEntity
 import com.personal.vibratuner.data.local.db.PlaylistSummary
 import com.personal.vibratuner.data.local.db.PlaylistTrackEntity
 import com.personal.vibratuner.data.local.db.PlaylistTrackInput
+import com.personal.vibratuner.data.local.db.TrackEntity
+import com.personal.vibratuner.data.local.db.TrackSource
+import com.personal.vibratuner.ui.music.favoritesFirst
+import com.personal.vibratuner.ui.components.TrackRowAction
+import com.personal.vibratuner.ui.components.TrackRowContext
+import com.personal.vibratuner.ui.components.trackRowActions
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -33,6 +39,35 @@ class PlaylistRepositoryTest {
 
     private val dao = FakePlaylistDao()
     private val repository = PlaylistRepository(dao, FakeAlarmDao())
+
+    @Test
+    fun generatedPlaylistFollowsLibraryAndCannotBeManuallyChanged() = runTest {
+        val library = MutableStateFlow(emptyList<TrackEntity>())
+        val repo = PlaylistRepository(dao, FakeAlarmDao(), library)
+        val userId = repo.createPlaylist("Созданные треки")
+        val id = PlaylistEntity.GENERATED_PLAYLIST_ID
+        val imported = TrackEntity(1, "content://import/1", "1")
+        val generated = TrackEntity(2, "content://generated/2", "2", source = TrackSource.GENERATED.value)
+        library.value = listOf(imported)
+        assertNull(repo.getPlaylistOnce(id))
+        library.value = listOf(imported, generated, generated.copy(id = 3, uri = "content://generated/3"))
+        val cards = favoritesFirst(repo.observeLibraryPlaylists().first())
+        assertEquals(listOf(PlaylistEntity.FAVORITES_PLAYLIST_ID, id, userId), cards.map { it.id })
+        assertEquals(2, cards[1].trackCount)
+        assertTrue(cards[1].isSystem)
+        assertEquals(repo.getTracksOnce(id), repo.observePlaylistTracks(id).first())
+        assertEquals(listOf("2", "2"), repo.getTracksOnce(id).map { it.title })
+        assertFalse(repo.deletePlaylist(id))
+        assertFalse(repo.renamePlaylist(id, "X"))
+        assertFalse(repo.addTrackToPlaylist(id, PlaylistTrackInput(imported.uri, imported.title)))
+        assertEquals(
+            listOf(TrackRowAction.EDIT_GENERATED, TrackRowAction.ADD_TO_PLAYLIST),
+            trackRowActions(TrackRowContext.InPlaylist(id), generated = true)
+        )
+        library.value = listOf(imported)
+        assertTrue(repo.playlistsWithCounts().first().none { it.id == id })
+        assertTrue(repo.getTracksOnce(id).isEmpty())
+    }
 
     @Test
     fun createPlaylistRejectsBlankName() = runTest {
@@ -180,7 +215,7 @@ class PlaylistRepositoryTest {
         assertTrue(repository.deletePlaylist(first))
         assertEquals(
             setOf(shared.trackUri),
-            repository.referencedTrackUris(setOf(shared.trackUri, onlyFirst.trackUri))
+            repository.referencedTrackUris(setOf("  ${shared.trackUri}  ", onlyFirst.trackUri))
         )
         assertEquals(emptySet<String>(), repository.referencedTrackUris(emptySet()))
     }
@@ -412,19 +447,6 @@ private class FakePlaylistDao : PlaylistDao {
         val id = addLink(playlistId, track, addedAt)
         if (id != -1L) bump()
         return id
-    }
-
-    override suspend fun insertTracks(
-        playlistId: Long,
-        tracks: List<PlaylistTrackInput>,
-        addedAt: Long
-    ): Int {
-        var added = 0
-        tracks.forEach { track ->
-            if (addLink(playlistId, track, addedAt) != -1L) added++
-        }
-        if (added > 0) bump()
-        return added
     }
 
     override suspend fun deleteTrack(playlistId: Long, trackUri: String): Int {

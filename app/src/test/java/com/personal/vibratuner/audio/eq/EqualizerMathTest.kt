@@ -103,7 +103,7 @@ class EqualizerMathTest {
     @Test
     fun bandLevels_fiveBandBassOnlyFull() {
         assertArrayEquals(
-            intArrayOf(1500, 1500, 180, 0, 0),
+            intArrayOf(1500, 1500, 20, 0, 0),
             EqualizerMath.bandLevelsMillibels(100, 0, fiveBand, -1500, 1500)
         )
     }
@@ -111,7 +111,7 @@ class EqualizerMathTest {
     @Test
     fun bandLevels_fiveBandBassCutFull() {
         assertArrayEquals(
-            intArrayOf(-1500, -1500, -180, 0, 0),
+            intArrayOf(-1500, -1500, -20, 0, 0),
             EqualizerMath.bandLevelsMillibels(-100, 0, fiveBand, -1500, 1500)
         )
     }
@@ -119,7 +119,7 @@ class EqualizerMathTest {
     @Test
     fun bandLevels_fiveBandTrebleOnlyFull() {
         assertArrayEquals(
-            intArrayOf(0, 0, 0, 1300, 1500),
+            intArrayOf(0, 0, 0, 1475, 1500),
             EqualizerMath.bandLevelsMillibels(0, 100, fiveBand, -1500, 1500)
         )
     }
@@ -127,7 +127,7 @@ class EqualizerMathTest {
     @Test
     fun bandLevels_fiveBandTrebleCutFull() {
         assertArrayEquals(
-            intArrayOf(0, 0, 0, -1300, -1500),
+            intArrayOf(0, 0, 0, -1475, -1500),
             EqualizerMath.bandLevelsMillibels(0, -100, fiveBand, -1500, 1500)
         )
     }
@@ -135,7 +135,7 @@ class EqualizerMathTest {
     @Test
     fun bandLevels_fiveBandBassAndTrebleFull() {
         assertArrayEquals(
-            intArrayOf(1500, 1500, 180, 1300, 1500),
+            intArrayOf(1500, 1500, 20, 1475, 1500),
             EqualizerMath.bandLevelsMillibels(100, 100, fiveBand, -1500, 1500)
         )
     }
@@ -143,7 +143,7 @@ class EqualizerMathTest {
     @Test
     fun bandLevels_fiveBandBassCutAndTrebleCutFull() {
         assertArrayEquals(
-            intArrayOf(-1500, -1500, -180, -1300, -1500),
+            intArrayOf(-1500, -1500, -20, -1475, -1500),
             EqualizerMath.bandLevelsMillibels(-100, -100, fiveBand, -1500, 1500)
         )
     }
@@ -159,13 +159,22 @@ class EqualizerMathTest {
     @Test
     fun bandLevels_halfValuesAreHalfOfHardwareRange() {
         assertArrayEquals(
-            intArrayOf(750, 750, 90, 0, 0),
+            intArrayOf(750, 750, 10, 0, 0),
             EqualizerMath.bandLevelsMillibels(50, 0, fiveBand, -1500, 1500)
         )
         assertArrayEquals(
-            intArrayOf(-750, -750, -90, 0, 0),
+            intArrayOf(-750, -750, -10, 0, 0),
             EqualizerMath.bandLevelsMillibels(-50, 0, fiveBand, -1500, 1500)
         )
+    }
+
+    @Test
+    fun shelvesAreMirroredInOctavesAndKeepMidrangeNeutral() {
+        val centers = intArrayOf(125_000, 250_000, 500_000, 1_000_000, 2_000_000, 4_000_000, 8_000_000)
+        for (p in -100..100) {
+            val levels = EqualizerMath.bandLevelsMillibels(p, -p, centers, -1200, 1200)
+            assertArrayEquals(intArrayOf(12 * p, 12 * p, 6 * p, 0, -6 * p, -12 * p, -12 * p), levels)
+        }
     }
 
     @Test

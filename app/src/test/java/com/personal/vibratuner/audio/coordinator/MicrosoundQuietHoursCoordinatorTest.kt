@@ -96,4 +96,16 @@ class MicrosoundQuietHoursCoordinatorTest {
 
         assertTrue(coordinator.state is CoordinatorState.MicroSoundActive)
     }
+
+    @Test
+    fun queuedSoundIsSkippedWhenQuietHoursStartBeforePlayback() {
+        val coordinator = coordinatorWithQuietHours()
+        coordinator.processEvent(trigger(at(22, 59)))
+        coordinator.processEvent(trigger(at(22, 59)))
+
+        val actions = coordinator.processEvent(CoordinatorEvent.MicroSoundCompleted(at(23, 0)))
+
+        assertEquals(CoordinatorState.Idle, coordinator.state)
+        assertFalse(actions.any { it is CoordinatorAction.PlayMicroSoundTrack })
+    }
 }

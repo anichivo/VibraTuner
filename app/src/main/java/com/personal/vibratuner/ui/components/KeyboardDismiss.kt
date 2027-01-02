@@ -1,11 +1,13 @@
 package com.personal.vibratuner.ui.components
 
+import android.view.WindowManager
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -16,6 +18,7 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 
 /**
  * ЕДИНЫЙ помощник клавиатуры и фокуса для всех экранов, диалогов и листов,
@@ -37,6 +40,16 @@ fun Modifier.dismissKeyboardOnTapOutside(): Modifier = composed {
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val imeVisible = WindowInsets.isImeVisible
+    // В диалоге Android по умолчанию может сдвинуть заголовок под статус-бар.
+    // Уменьшаем само окно, не добавляя второй отступ над клавиатурой.
+    val view = LocalView.current
+    DisposableEffect(view) {
+        val window = view.findDialogWindow()
+        val previousMode = window?.attributes?.softInputMode
+        @Suppress("DEPRECATION")
+        window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        onDispose { if (previousMode != null) window.setSoftInputMode(previousMode) }
+    }
     // Реагируем только на переход «клавиатура была видна -> скрылась»:
     // на первом кадре и при отсутствии клавиатуры фокус не трогаем.
     var wasImeVisible by remember { mutableStateOf(imeVisible) }

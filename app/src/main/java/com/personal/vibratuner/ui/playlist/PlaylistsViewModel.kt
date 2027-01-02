@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Локальные плейлисты «Моей медиатеки» (карусель вкладки) и операции
@@ -51,7 +52,7 @@ class PlaylistsViewModel(application: Application) : AndroidViewModel(applicatio
     /** Результат удаления для одноразового Snackbar на «Музыке». */
     val deleteEvent: StateFlow<PlaylistDeleteEvent?> = _deleteEvent.asStateFlow()
 
-    private var deleteEventCounter = 0L
+    private val deleteEventCounter = AtomicLong(0L)
 
     /**
      * Локальные плейлисты библиотеки — «Любимое», пользовательские и добавленные
@@ -83,14 +84,6 @@ class PlaylistsViewModel(application: Application) : AndroidViewModel(applicatio
             val id = playlists.createPlaylist(name)
             if (id <= 0L) {
                 Log.w(TAG, "Плейлист не создан: имя отклонено валидацией")
-            }
-        }
-    }
-
-    fun renamePlaylist(playlistId: Long, name: String) {
-        viewModelScope.launch {
-            if (!playlists.renamePlaylist(playlistId, name)) {
-                Log.w(TAG, "Плейлист id=$playlistId не переименован")
             }
         }
     }
@@ -179,9 +172,7 @@ class PlaylistsViewModel(application: Application) : AndroidViewModel(applicatio
                             "скачанных по одному ${standaloneDownloadedUris.size}"
                     )
                     _deleteEvent.value = PlaylistDeleteEvent(
-                        eventId = ++deleteEventCounter,
-                        playlistId = playlistId,
-                        trackUris = trackUris
+                        eventId = deleteEventCounter.incrementAndGet()
                     )
                 }
             } catch (e: CancellationException) {
@@ -208,6 +199,8 @@ class PlaylistsViewModel(application: Application) : AndroidViewModel(applicatio
                 val uris = playlists.getTracksOnce(playlistId).map { it.trackUri }
                 Log.i(TAG, "Повторная загрузка плейлиста id=$playlistId: треков ${uris.size}")
                 downloads.startPlaylistDownload(playlistId, uris)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Не удалось повторить загрузку плейлиста id=$playlistId: ${e.message}")
             }
@@ -273,7 +266,5 @@ class PlaylistsViewModel(application: Application) : AndroidViewModel(applicatio
  * К этому моменту БД и скачанные файлы уже удалены, воспроизведение остановлено.
  */
 data class PlaylistDeleteEvent(
-    val eventId: Long,
-    val playlistId: Long,
-    val trackUris: Set<String>
+    val eventId: Long
 )

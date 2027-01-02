@@ -5,6 +5,15 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class VolumeCalculatorTest {
+    @Test
+    fun relativeModeScalesBothPlayersExactlyOnce() {
+        val settings = EqualizerSettings(scheduledFromMax = false)
+        assertEquals(0.5f, VolumeCalculator.calculateTargetMusicGain(0.5f, 0.3f, settings), 0f)
+        assertEquals(0.3f, VolumeCalculator.calculateTargetMusicGain(null, 0.3f, settings), 0f)
+        assertEquals(0.2f, VolumeCalculator.scheduledPlayerGain(0.2f, settings), 0f)
+        assertEquals(1f, VolumeCalculator.scheduledPlayerGain(0.2f, EqualizerSettings.DEFAULT), 0f)
+    }
+
 
     // --- Прогресс нарастания громкости (Volume Ramp) ---
 
@@ -28,9 +37,9 @@ class VolumeCalculatorTest {
     // --- Выбор усиления по источнику запуска (предел музыки удалён) ---
 
     @Test
-    fun alarmPlayback_usesSessionGain() {
+    fun alarmPlayback_doesNotAttenuateDeviceLevelTwice() {
         assertEquals(
-            0.90f,
+            1.0f,
             VolumeCalculator.calculateTargetMusicGain(alarmGain = 0.90f, currentGain = 1.0f),
             0.001f
         )
@@ -100,14 +109,14 @@ class VolumeCalculatorTest {
     }
 
     @Test
-    fun effectiveVolumes_microsoundIsRelativeToSessionVolumeAndOwnGain() {
+    fun effectiveVolumes_microsoundIsIndependentOfSessionVolume() {
         val volumes = VolumeCalculator.effectiveVolumes(
             sessionVolume = 0.5f,
             microsoundVolume = 0.8f
         )
 
         assertEquals(0.5f, volumes.music, 0.001f)
-        assertEquals(0.4f, volumes.microsound, 0.001f)
+        assertEquals(0.8f, volumes.microsound, 0.001f)
     }
 
     @Test

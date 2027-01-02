@@ -4,9 +4,12 @@ import android.content.Context
 import android.content.Intent
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
 import android.provider.OpenableColumns
 import android.util.Log
-import androidx.documentfile.provider.DocumentFile
+import androidx.core.net.toUri
+import com.personal.vibratuner.core.i18n.AppLocale
 import com.personal.vibratuner.data.local.db.TrackEntity
 import com.personal.vibratuner.data.local.db.TrackUriNormalizer
 
@@ -24,10 +27,15 @@ object SafTrackImporter {
      * доступа уже не будет).
      */
     fun takePersistablePermission(context: Context, uri: Uri): Boolean {
+        return persistReadAccess(context, uri) && hasPersistedReadPermission(context, uri)
+    }
+
+    /** Для отдельных файлов не перечитываем весь список грантов на каждый URI. */
+    fun persistReadAccess(context: Context, uri: Uri): Boolean {
         return try {
             val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
             context.contentResolver.takePersistableUriPermission(uri, flags)
-            hasPersistedReadPermission(context, uri)
+            true
         } catch (e: Exception) {
             Log.w(TAG, "Не удалось сохранить persistable URI разрешение для $uri", e)
             false
@@ -36,18 +44,30 @@ object SafTrackImporter {
 
     /** Сохранён ли у приложения persistable-доступ на чтение [uri]. */
     fun hasPersistedReadPermission(context: Context, uri: Uri): Boolean = try {
-        context.contentResolver.persistedUriPermissions.any { permission ->
-            permission.uri == uri && permission.isReadPermission
-        }
+        checkPersistedReadPermission(context, uri)
     } catch (e: Exception) {
         Log.w(TAG, "Не удалось проверить persistable URI разрешения: ${e.message}")
         false
     }
 
-    fun extractTrackFromUri(context: Context, uri: Uri): TrackEntity? {
+    /**
+     * Проверка persistable-доступа с пробросом системных ошибок (нужна [FolderImportSync],
+     * чтобы отличать временный сбой ContentResolver от реального отзыва доступа).
+     */
+    internal fun checkPersistedReadPermission(context: Context, uri: Uri): Boolean =
+        context.contentResolver.persistedUriPermissions.any { permission ->
+            permission.uri == uri && permission.isReadPermission
+        }
+
+    /** Открываем файл лишь после общей проверки дублей в TrackImportInserter. */
+    fun readMetadata(context: Context, candidate: TrackEntity): TrackEntity? {
+        val uri = candidate.uri.toUri()
         return try {
-            val fileName = queryDisplayName(context, uri) ?: uri.lastPathSegment ?: context.getString(com.personal.vibratuner.R.string.track_unknown_title)
-            var title = fileName.substringBeforeLast('.')
+            val fallbackTitle = AppLocale.localizedContext(context)
+                .getString(com.personal.vibratuner.R.string.track_unknown_title)
+            val fileName = candidate.title.takeIf { it.isNotBlank() }
+                ?: queryDisplayName(context, uri) ?: uri.lastPathSegment ?: fallbackTitle
+            var title = fileName.substringBeforeLast('.').ifBlank { fileName.ifBlank { fallbackTitle } }
             var artist = ""
             var durationMs = 0L
 
@@ -107,32 +127,75 @@ object SafTrackImporter {
             takePersistablePermission(context, treeUri)
         }
 
-        val rootDoc = DocumentFile.fromTreeUri(context, treeUri) ?: return results
-        traverseDirectory(context, rootDoc, results)
+        // Сохраняем прежний порядок обхода в глубину. Курсор закрывается до
+        // перехода в подкаталог, включая деревья с циклическими ссылками.
+        val root = DocumentsContract.getTreeDocumentId(treeUri)
+        val pending = ArrayDeque<Child>()
+        val visited = HashSet<String>()
+        pending.addLast(Child(root, "", Document.MIME_TYPE_DIR))
+        while (pending.isNotEmpty()) {
+            val child = pending.removeLast()
+            if (child.mime == Document.MIME_TYPE_DIR) {
+                if (!visited.add(child.id)) continue
+                try {
+                    val children = queryChildren(context, treeUri, child.id)
+                    for (i in children.indices.reversed()) pending.addLast(children[i])
+                } catch (e: SecurityException) {
+                    if (child.id == root) throw e
+                    Log.w(TAG, "Нет доступа к подпапке ${child.id}", e)
+                } catch (e: Exception) {
+                    if (child.id == root) throw e
+                    Log.w(TAG, "Не удалось открыть подпапку ${child.id}", e)
+                }
+            } else if (child.mime.startsWith("audio/", ignoreCase = true) ||
+                child.name.substringAfterLast('.', "").lowercase() in SUPPORTED_EXTENSIONS
+            ) {
+                val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, child.id)
+                results.add(TrackEntity(uri = uri.toString(), title = child.name))
+            }
+        }
         return results
     }
 
-    private fun traverseDirectory(context: Context, directory: DocumentFile, results: MutableList<TrackEntity>) {
-        try {
-            val files = directory.listFiles()
-            for (file in files) {
-                if (file.isDirectory) {
-                    traverseDirectory(context, file, results)
-                } else if (file.isFile) {
-                    val name = file.name ?: ""
-                    val ext = name.substringAfterLast('.', "").lowercase()
-                    val type = file.type
-                    val isAudio = (type != null && type.startsWith("audio/")) || SUPPORTED_EXTENSIONS.contains(ext)
-                    if (isAudio) {
-                        val track = extractTrackFromUri(context, file.uri)
-                        if (track != null) {
-                            results.add(track)
+    private data class Child(val id: String, val name: String, val mime: String)
+
+    // Один запрос на каталог вместо нескольких обращений к провайдеру на файл.
+    private fun queryChildren(context: Context, tree: Uri, parent: String): List<Child> {
+        val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent)
+        val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE)
+        val resolver = context.contentResolver
+        val cursor = try {
+            resolver.query(uri, columns, null, null, null)
+        } catch (e: IllegalArgumentException) {
+            // Некоторые провайдеры работают только со стандартной проекцией.
+            Log.w(TAG, "Провайдер отклонил список колонок", e)
+            null
+        } ?: resolver.query(uri, null, null, null, null)
+            ?: throw java.io.IOException("Провайдер не вернул содержимое папки")
+        return cursor.use {
+            val id = it.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID)
+            val name = it.getColumnIndex(Document.COLUMN_DISPLAY_NAME)
+            val mime = it.getColumnIndex(Document.COLUMN_MIME_TYPE)
+            buildList {
+                while (it.moveToNext()) {
+                    val childId = it.getString(id) ?: continue
+                    val displayName = if (name >= 0) it.getString(name) else null
+                    val type = if (mime >= 0) it.getString(mime) else null
+                    if (displayName != null && type != null) {
+                        add(Child(childId, displayName, type))
+                    } else {
+                        val document = DocumentsContract.buildDocumentUriUsingTree(tree, childId)
+                        val fallbackType = type ?: try {
+                            resolver.getType(document)
+                        } catch (e: RuntimeException) {
+                            Log.w(TAG, "Не удалось определить тип документа", e)
+                            null
                         }
+                        val title = displayName ?: queryDisplayName(context, document)
+                        add(Child(childId, title.orEmpty(), fallbackType.orEmpty()))
                     }
                 }
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Ошибка сканирования директории ${directory.uri}: ${e.message}", e)
         }
     }
 

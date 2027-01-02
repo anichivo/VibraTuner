@@ -1,24 +1,48 @@
 package com.personal.vibratuner.data.local.datastore
 
 import android.content.Context
+import android.util.Log
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.personal.vibratuner.audio.ScheduleBluetooth
+import com.personal.vibratuner.core.i18n.AppLanguage
 import com.personal.vibratuner.audio.microsound.BuiltinMicrosoundCatalog
 import com.personal.vibratuner.audio.microsound.MicrosoundIntervalRule
 import com.personal.vibratuner.audio.microsound.MicrosoundWindow
 import com.personal.vibratuner.audio.microsound.PinnedMicrosoundSettings
 import com.personal.vibratuner.audio.microsound.QuietHoursSettings
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import java.io.IOException
 
-val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "vibra_tuner_preferences")
+val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "vibra_tuner_preferences",
+    corruptionHandler = ReplaceFileCorruptionHandler { error ->
+        Log.e("MusicPreferences", "Файл настроек повреждён, сброс к значениям по умолчанию", error)
+        emptyPreferences()
+    }
+)
+
+/** Безопасное чтение DataStore: IOException логируется и отдаёт пустые настройки вместо падения потока. */
+internal fun DataStore<Preferences>.safeData(tag: String): Flow<Preferences> =
+    data.catch { error ->
+        if (error is IOException) {
+            Log.e(tag, "Ошибка чтения DataStore: ${error.message}", error)
+            emit(emptyPreferences())
+        } else {
+            throw error
+        }
+    }
 
 /**
  * Последняя музыкальная сессия для восстановления мини-плеера при запуске
@@ -38,7 +62,7 @@ data class LastPlaybackSession(
  * обновляется (при следующем старте приложение попробует снова).
  */
 data class UpdateCheckSettings(
-    val enabled: Boolean = false,
+    val enabled: Boolean = true,
     val lastCheckTimeMs: Long = 0L,
     val latestVersionName: String? = null,
     val latestReleaseUrl: String? = null
@@ -47,6 +71,10 @@ data class UpdateCheckSettings(
 class MusicPreferencesDataStore(private val context: Context) {
 
     companion object {
+        private const val TAG = "MusicPreferences"
+        private val KEY_BLUETOOTH_ENABLED = booleanPreferencesKey("schedule_bluetooth_enabled")
+        private val KEY_BLUETOOTH_NAME = stringPreferencesKey("schedule_bluetooth_name")
+        private val KEY_BLUETOOTH_MISSED = stringPreferencesKey("schedule_bluetooth_missed")
         // Режим перемешивания треков (shuffle)
         val KEY_SHUFFLE_ENABLED = booleanPreferencesKey("shuffle_enabled")
         // Текущее желаемое усиление музыки (0.0f - 1.0f, по умолчанию 1.0f)
@@ -131,9 +159,11 @@ class MusicPreferencesDataStore(private val context: Context) {
         val KEY_LAST_PLAYBACK_TRACK_ID = longPreferencesKey("last_playback_track_id")
         val KEY_LAST_PLAYBACK_POSITION_MS = longPreferencesKey("last_playback_position_ms")
 
-        // Автопроверка обновлений (часть 1): переключатель (по умолчанию ВЫКЛ),
+        // Автопроверка обновлений (часть 1): переключатель (по умолчанию ВКЛ),
         // время последней успешной проверки и данные последнего релиза GitHub.
         val KEY_AUTO_UPDATE_CHECK_ENABLED = booleanPreferencesKey("auto_update_check_enabled")
+        val KEY_YOUTUBE_PLUGIN_ENABLED = booleanPreferencesKey("youtube_plugin_enabled")
+        val KEY_APP_LANGUAGE = stringPreferencesKey("app_language")
         val KEY_LAST_UPDATE_CHECK_TIME = longPreferencesKey("last_update_check_time")
         val KEY_LATEST_VERSION_NAME = stringPreferencesKey("latest_version_name")
         val KEY_LATEST_RELEASE_URL = stringPreferencesKey("latest_release_url")
@@ -152,11 +182,43 @@ class MusicPreferencesDataStore(private val context: Context) {
         const val DEFAULT_CHOPPY_PAUSE_MINUTES = 1
     }
 
-    val shuffleEnabledFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    private val preferencesFlow: Flow<Preferences> = context.dataStore.safeData(TAG)
+
+    val scheduleBluetoothFlow = preferencesFlow.map {
+        ScheduleBluetooth(it[KEY_BLUETOOTH_ENABLED] ?: false, it[KEY_BLUETOOTH_NAME].orEmpty())
+    }
+
+    suspend fun setScheduleBluetoothEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[KEY_BLUETOOTH_ENABLED] = enabled }
+    }
+
+    suspend fun enableScheduleBluetooth(name: String) {
+        if (name.isBlank()) return
+        context.dataStore.edit {
+            it[KEY_BLUETOOTH_NAME] = name.trim()
+            it[KEY_BLUETOOTH_ENABLED] = true
+        }
+    }
+
+    suspend fun setScheduleBluetoothName(name: String) {
+        context.dataStore.edit { it[KEY_BLUETOOTH_NAME] = name.trim() }
+    }
+
+    // Одно последнее сообщение, даже если сработал разовый сеанс при закрытом UI.
+    val missedBluetoothFlow = preferencesFlow.map { it[KEY_BLUETOOTH_MISSED] }
+
+    suspend fun setMissedBluetooth(name: String?) {
+        context.dataStore.edit {
+            if (name == null) it.remove(KEY_BLUETOOTH_MISSED)
+            else it[KEY_BLUETOOTH_MISSED] = name
+        }
+    }
+
+    val shuffleEnabledFlow: Flow<Boolean> = preferencesFlow.map { preferences ->
         preferences[KEY_SHUFFLE_ENABLED] ?: false
     }
 
-    val currentGainFlow: Flow<Float> = context.dataStore.data.map { preferences ->
+    val currentGainFlow: Flow<Float> = preferencesFlow.map { preferences ->
         preferences[KEY_CURRENT_GAIN] ?: DEFAULT_CURRENT_GAIN
     }
 
@@ -164,7 +226,7 @@ class MusicPreferencesDataStore(private val context: Context) {
      * Последняя музыкальная сессия или `null` (чистый первый запуск).
      * Невалидный (неположительный) id трактуется как отсутствие сессии.
      */
-    val lastPlaybackSessionFlow: Flow<LastPlaybackSession?> = context.dataStore.data.map { preferences ->
+    val lastPlaybackSessionFlow: Flow<LastPlaybackSession?> = preferencesFlow.map { preferences ->
         val trackId = preferences[KEY_LAST_PLAYBACK_TRACK_ID] ?: return@map null
         if (trackId <= 0L) {
             null
@@ -177,45 +239,63 @@ class MusicPreferencesDataStore(private val context: Context) {
         }
     }
 
-    val volumeRampDurationSecFlow: Flow<Int> = context.dataStore.data.map { preferences ->
+    val volumeRampDurationSecFlow: Flow<Int> = preferencesFlow.map { preferences ->
         preferences[KEY_VOLUME_RAMP_DURATION_SEC] ?: DEFAULT_RAMP_DURATION_SEC
     }
 
-    val choppyEnabledFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    val choppyEnabledFlow: Flow<Boolean> = preferencesFlow.map { preferences ->
         preferences[KEY_CHOPPY_ENABLED] ?: false
     }
 
-    val choppyPlayMinutesFlow: Flow<Int> = context.dataStore.data.map { preferences ->
+    val choppyPlayMinutesFlow: Flow<Int> = preferencesFlow.map { preferences ->
         preferences[KEY_CHOPPY_PLAY_MINUTES] ?: DEFAULT_CHOPPY_PLAY_MINUTES
     }
 
-    val choppyPauseMinutesFlow: Flow<Int> = context.dataStore.data.map { preferences ->
+    val choppyPauseMinutesFlow: Flow<Int> = preferencesFlow.map { preferences ->
         preferences[KEY_CHOPPY_PAUSE_MINUTES] ?: DEFAULT_CHOPPY_PAUSE_MINUTES
     }
 
-    val alarmLongPressHintShownFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    val alarmLongPressHintShownFlow: Flow<Boolean> = preferencesFlow.map { preferences ->
         preferences[KEY_ALARM_LONG_PRESS_HINT_SHOWN] ?: false
     }
 
     /** Показывался ли уже диалог запроса разрешения на уведомления. */
     val notificationPermissionPromptShownFlow: Flow<Boolean> =
-        context.dataStore.data.map { preferences ->
+        preferencesFlow.map { preferences ->
             preferences[KEY_NOTIFICATION_PERMISSION_PROMPT_SHOWN] ?: false
         }
 
     /** Показывался ли уже приветственный диалог первого запуска. */
-    val welcomeShownFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    val welcomeShownFlow: Flow<Boolean> = preferencesFlow.map { preferences ->
         preferences[KEY_WELCOME_SHOWN] ?: false
     }
 
     /** Приняты ли правила первого запуска (обязательное окно после приветствия). */
-    val termsAcceptedFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    val termsAcceptedFlow: Flow<Boolean> = preferencesFlow.map { preferences ->
         preferences[KEY_TERMS_ACCEPTED] ?: false
+    }
+
+    val youtubePluginEnabledFlow: Flow<Boolean> = preferencesFlow.map {
+        it[KEY_YOUTUBE_PLUGIN_ENABLED] ?: false
+    }
+
+    suspend fun setYoutubePluginEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[KEY_YOUTUBE_PLUGIN_ENABLED] = enabled }
+    }
+
+    val appLanguageFlow: Flow<AppLanguage> = preferencesFlow.map { preferences ->
+        AppLanguage.fromStorage(preferences[KEY_APP_LANGUAGE])
+    }
+
+    suspend fun setAppLanguage(language: AppLanguage) {
+        context.dataStore.edit { preferences ->
+            preferences[KEY_APP_LANGUAGE] = language.storageValue
+        }
     }
 
     /** Показывалась ли уже подсказка в фильтре «Скачанные» (только один раз). */
     val downloadedFilterHintShownFlow: Flow<Boolean> =
-        context.dataStore.data.map { preferences ->
+        preferencesFlow.map { preferences ->
             preferences[KEY_DOWNLOADED_FILTER_HINT_SHOWN] ?: false
         }
 
@@ -223,25 +303,25 @@ class MusicPreferencesDataStore(private val context: Context) {
      * Сохранённая папка импорта (tree-URI) или `null`, если пользователь ещё
      * не выбирал папку. Пустая строка трактуется как отсутствие папки.
      */
-    val importFolderUriFlow: Flow<String?> = context.dataStore.data.map { preferences ->
+    val importFolderUriFlow: Flow<String?> = preferencesFlow.map { preferences ->
         preferences[KEY_IMPORT_FOLDER_URI]?.takeIf { it.isNotBlank() }
     }
 
     /**
-     * Состояние автопроверки обновлений: переключатель (по умолчанию выключен),
+     * Состояние автопроверки обновлений: переключатель (по умолчанию включён),
      * время последней успешной проверки и данные последнего найденного релиза.
      * Пустые строки трактуются как отсутствие данных.
      */
-    val updateCheckSettingsFlow: Flow<UpdateCheckSettings> = context.dataStore.data.map { preferences ->
+    val updateCheckSettingsFlow: Flow<UpdateCheckSettings> = preferencesFlow.map { preferences ->
         UpdateCheckSettings(
-            enabled = preferences[KEY_AUTO_UPDATE_CHECK_ENABLED] ?: false,
+            enabled = preferences[KEY_AUTO_UPDATE_CHECK_ENABLED] ?: true,
             lastCheckTimeMs = (preferences[KEY_LAST_UPDATE_CHECK_TIME] ?: 0L).coerceAtLeast(0L),
             latestVersionName = preferences[KEY_LATEST_VERSION_NAME]?.takeIf { it.isNotBlank() },
             latestReleaseUrl = preferences[KEY_LATEST_RELEASE_URL]?.takeIf { it.isNotBlank() }
         )
     }
 
-    val quietHoursFlow: Flow<QuietHoursSettings> = context.dataStore.data.map { preferences ->
+    val quietHoursFlow: Flow<QuietHoursSettings> = preferencesFlow.map { preferences ->
         QuietHoursSettings(
             enabled = preferences[KEY_QUIET_HOURS_ENABLED] ?: false,
             startMinuteOfDay = (preferences[KEY_QUIET_HOURS_START_MINUTE]
@@ -257,7 +337,7 @@ class MusicPreferencesDataStore(private val context: Context) {
      * собственного звука не имеет и использует эти же [PinnedMicrosoundSettings.uri]
      * и [PinnedMicrosoundSettings.gain].
      */
-    val pinnedMicrosoundFlow: Flow<PinnedMicrosoundSettings> = context.dataStore.data.map { preferences ->
+    val pinnedMicrosoundFlow: Flow<PinnedMicrosoundSettings> = preferencesFlow.map { preferences ->
         val uri = preferences[KEY_PINNED_MICROSOUND_URI] ?: ""
         val enabled = (preferences[KEY_PINNED_MICROSOUND_ENABLED] ?: false) && uri.isNotBlank()
         val fakeIntervals = MicrosoundIntervalRule.sanitize(
@@ -290,13 +370,6 @@ class MusicPreferencesDataStore(private val context: Context) {
     suspend fun setShuffleEnabled(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[KEY_SHUFFLE_ENABLED] = enabled
-        }
-    }
-
-    suspend fun setCurrentGain(gain: Float) {
-        val clamped = gain.coerceIn(0f, 1f)
-        context.dataStore.edit { preferences ->
-            preferences[KEY_CURRENT_GAIN] = clamped
         }
     }
 
@@ -382,8 +455,8 @@ class MusicPreferencesDataStore(private val context: Context) {
     }
 
     /**
-     * Переключатель «Проверять обновления». Выключен по умолчанию: сеть
-     * расходуется только после явного согласия пользователя.
+     * Переключатель «Проверять обновления». Включён по умолчанию;
+     * пользователь может отключить проверку в настройках.
      */
     suspend fun setAutoUpdateCheckEnabled(enabled: Boolean) {
         context.dataStore.edit { preferences ->

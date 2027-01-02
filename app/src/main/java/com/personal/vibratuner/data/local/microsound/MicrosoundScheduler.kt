@@ -4,20 +4,26 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import com.personal.vibratuner.R
 import com.personal.vibratuner.VibraTunerApplication
 import com.personal.vibratuner.audio.microsound.BuiltinMicrosoundCatalog
 import com.personal.vibratuner.audio.microsound.MicrosoundCalculator
 import com.personal.vibratuner.audio.microsound.MicrosoundQuietHoursConflict
 import com.personal.vibratuner.audio.microsound.MicrosoundQuietHoursConflictCalculator
+import com.personal.vibratuner.audio.microsound.MicrosoundWindow
 import com.personal.vibratuner.audio.microsound.MicrosoundWindowCalculator
 import com.personal.vibratuner.audio.microsound.PinnedMicrosoundSettings
 import com.personal.vibratuner.audio.microsound.QuietHoursCalculator
 import com.personal.vibratuner.audio.microsound.QuietHoursSettings
+import com.personal.vibratuner.core.i18n.AppLocale
 import com.personal.vibratuner.core.platform.AlarmScheduleMode
 import com.personal.vibratuner.core.platform.PlatformCompat
 import com.personal.vibratuner.data.local.db.MicrosoundEntity
 import com.personal.vibratuner.receiver.MicrosoundReceiver
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.ZoneId
 
 /**
@@ -36,6 +42,9 @@ object MicrosoundScheduler {
     private const val REQUEST_CODE_BASE = 4000
     private const val FAKE_PINNED_REQUEST_CODE = 3100
 
+    /** Сериализует планирование и полное перепланирование микрозвуков. */
+    private val scheduleMutex = Mutex()
+
     /**
      * Запланировать следующее срабатывание для конкретного микрозвука.
      */
@@ -43,99 +52,35 @@ object MicrosoundScheduler {
         context: Context,
         microsound: MicrosoundEntity,
         fromTimestampMs: Long = System.currentTimeMillis()
+    ): Long = scheduleMutex.withLock {
+        scheduleNextLocked(context, microsound, fromTimestampMs)
+    }
+
+    private suspend fun scheduleNextLocked(
+        context: Context,
+        microsound: MicrosoundEntity,
+        fromTimestampMs: Long
     ): Long {
         if (!microsound.isEnabled) {
             cancel(context, microsound.id)
             return -1L
         }
 
-        val calculatedTriggerMs = MicrosoundCalculator.calculateNextTriggerTime(
-            nowEpochMs = fromTimestampMs,
-            minMinutes = microsound.minIntervalMinutes,
-            maxMinutes = microsound.maxIntervalMinutes
-        )
+        val triggerTimeMs = computeNextTriggerTime(
+            label = "Микрозвук id=${microsound.id}",
+            fromTimestampMs = fromTimestampMs,
+            minIntervalMinutes = microsound.minIntervalMinutes,
+            maxIntervalMinutes = microsound.maxIntervalMinutes,
+            window = microsound.window,
+            onFullConflict = { cancel(context, microsound.id) }
+        ) ?: return -1L
 
-        val zoneId = ZoneId.systemDefault()
-        val quietHours = loadQuietHoursSettings()
-        val window = microsound.window
-
-        // Этап 4: глобальные «Часы тишины» ВСЕГДА важнее собственного окна.
-        // Окно, целиком лежащее в тишине, не даст ни одного срабатывания,
-        // пока настройки не изменятся: сигнал не ставим вовсе, чтобы не
-        // создавать «мёртвых» сигналов и петель перепланирования на каждом
-        // срабатывании. Изменение часов тишины/окна перепланирует микрозвук.
-        if (window != null &&
-            MicrosoundQuietHoursConflictCalculator.conflict(quietHours, window) ==
-            MicrosoundQuietHoursConflict.FULL
-        ) {
-            cancel(context, microsound.id)
-            Log.i(
-                TAG,
-                "Микрозвук id=${microsound.id}: окно работы " +
-                    "${window.startMinuteOfDay}-${window.endMinuteOfDay} целиком попадает " +
-                    "в часы тишины — сигнал не планируется до изменения настроек"
-            )
+        val pendingIntent = createPendingIntent(context, microsound.id)
+        val mode = PlatformCompat.scheduleMicrosoundAlarm(context, triggerTimeMs, pendingIntent)
+        if (mode == AlarmScheduleMode.FAILED) {
+            Log.e(TAG, "Микрозвук id=${microsound.id} не запланирован на $triggerTimeMs (режим: $mode)")
             return -1L
         }
-
-        // Собственное окно работы микрозвука (Stage 3): срабатывание может быть
-        // только внутри него. Время вне окна переносится на начало следующего
-        // окна чистой функцией MicrosoundWindowCalculator (без разброса).
-        val windowedTriggerMs = MicrosoundWindowCalculator.clipToWindow(
-            candidateEpochMs = calculatedTriggerMs,
-            window = window,
-            zoneId = zoneId
-        )
-        if (windowedTriggerMs != calculatedTriggerMs) {
-            Log.i(
-                TAG,
-                "Микрозвук id=${microsound.id}: время $calculatedTriggerMs вне окна работы " +
-                    "(${microsound.windowStartMinutes}-${microsound.windowEndMinutes}), " +
-                    "перенесено на начало следующего окна $windowedTriggerMs"
-            )
-        }
-
-        // Затем глобальные «Часы тишины»:
-        // - окно есть: берём БЛИЖАЙШИЙ реально играемый момент (конец тишины
-        //   или начало окна — что позже), иначе прежний сдвиг «конец тишины +
-        //   случайный интервал» мог вынести срабатывание из окна и зациклить
-        //   планирование;
-        // - окна нет («весь день»): прежнее поведение этапа 3 — конец тишины
-        //   плюс случайный интервал min..max.
-        val triggerTimeMs = if (window != null) {
-            MicrosoundQuietHoursConflictCalculator.nextPlayableEpochMs(
-                candidateEpochMs = windowedTriggerMs,
-                quietHours = quietHours,
-                window = window,
-                zoneId = zoneId
-            ) ?: run {
-                cancel(context, microsound.id)
-                Log.e(
-                    TAG,
-                    "Микрозвук id=${microsound.id}: внутри окна нет момента вне часов " +
-                        "тишины — сигнал не планируется до изменения настроек"
-                )
-                return -1L
-            }
-        } else {
-            QuietHoursCalculator.shiftIfWithinQuietHours(
-                triggerEpochMs = windowedTriggerMs,
-                settings = quietHours,
-                minIntervalMinutes = microsound.minIntervalMinutes,
-                maxIntervalMinutes = microsound.maxIntervalMinutes,
-                zoneId = zoneId
-            )
-        }
-        if (triggerTimeMs != windowedTriggerMs) {
-            Log.i(
-                TAG,
-                "Микрозвук id=${microsound.id}: время попало в часы тишины, " +
-                    "сдвинуто с $windowedTriggerMs на $triggerTimeMs"
-            )
-        }
-
-        val pendingIntent = createPendingIntent(context, microsound)
-        val mode = PlatformCompat.scheduleMicrosoundAlarm(context, triggerTimeMs, pendingIntent)
 
         val intervalMin = ((triggerTimeMs - fromTimestampMs) / 60_000L).toInt()
         Log.i(
@@ -150,35 +95,34 @@ object MicrosoundScheduler {
      * Отменить запланированное срабатывание микрозвука по ID.
      */
     fun cancel(context: Context, microsoundId: Long) {
-        val dummyEntity = MicrosoundEntity(
-            id = microsoundId,
-            title = "",
-            uri = "",
-            minIntervalMinutes = 1,
-            maxIntervalMinutes = 2
-        )
-        val pendingIntent = createPendingIntent(context, dummyEntity)
-        PlatformCompat.cancelAlarmSafely(context, pendingIntent)
+        cancelExisting(context, microsoundId, legacy = false)
         Log.i(TAG, "Микрозвук id=$microsoundId отменен")
     }
 
     /**
      * Запланировать следующее срабатывание фейк-включения колонки.
-     * Возвращает время срабатывания или -1, если фейк выключен (тогда старый
-     * сигнал отменяется).
+     * Возвращает время срабатывания или -1, если сигнал не запланирован.
      */
     suspend fun scheduleNextFake(
         context: Context,
         fromTimestampMs: Long = System.currentTimeMillis()
-    ): Long {
+    ): Long = scheduleMutex.withLock {
         val settings = loadPinnedMicrosoundSettings()
-        return scheduleNextFake(context, settings, fromTimestampMs)
+        scheduleNextFakeLocked(context, settings, fromTimestampMs)
     }
 
     suspend fun scheduleNextFake(
         context: Context,
         settings: PinnedMicrosoundSettings,
         fromTimestampMs: Long = System.currentTimeMillis()
+    ): Long = scheduleMutex.withLock {
+        scheduleNextFakeLocked(context, settings, fromTimestampMs)
+    }
+
+    private suspend fun scheduleNextFakeLocked(
+        context: Context,
+        settings: PinnedMicrosoundSettings,
+        fromTimestampMs: Long
     ): Long {
         if (!settings.fakeCanPlay) {
             cancelFake(context)
@@ -190,78 +134,15 @@ object MicrosoundScheduler {
             return -1L
         }
 
-        val zoneId = ZoneId.systemDefault()
-        val quietHours = loadQuietHoursSettings()
-        val window = settings.fakeWindow
-        val rawTriggerMs = MicrosoundCalculator.calculateNextTriggerTime(
-            nowEpochMs = fromTimestampMs,
-            minMinutes = settings.fakeMinIntervalMinutes,
-            maxMinutes = settings.fakeMaxIntervalMinutes
-        )
+        val triggerTimeMs = computeNextTriggerTime(
+            label = "Фейк-включение колонки",
+            fromTimestampMs = fromTimestampMs,
+            minIntervalMinutes = settings.fakeMinIntervalMinutes,
+            maxIntervalMinutes = settings.fakeMaxIntervalMinutes,
+            window = settings.fakeWindow,
+            onFullConflict = { cancelFake(context) }
+        ) ?: return -1L
 
-        // Этап 4: часы тишины важнее окна фейка. Окно целиком в тишине —
-        // сигнал не нужен до изменения настроек (без петель перепланирования).
-        if (window != null &&
-            MicrosoundQuietHoursConflictCalculator.conflict(quietHours, window) ==
-            MicrosoundQuietHoursConflict.FULL
-        ) {
-            cancelFake(context)
-            Log.i(
-                TAG,
-                "Фейк-включение колонки: окно работы целиком попадает в часы тишины — " +
-                    "сигнал не планируется до изменения настроек"
-            )
-            return -1L
-        }
-
-        // Окно работы фейка — та же чистая функция, что у обычного микрозвука.
-        val windowedTriggerMs = MicrosoundWindowCalculator.clipToWindow(
-            candidateEpochMs = rawTriggerMs,
-            window = window,
-            zoneId = zoneId
-        )
-        if (windowedTriggerMs != rawTriggerMs) {
-            Log.i(
-                TAG,
-                "Фейк-включение колонки: время $rawTriggerMs вне окна работы, " +
-                    "перенесено на начало следующего окна $windowedTriggerMs"
-            )
-        }
-
-        // Часы тишины для фейка действуют так же, как для обычного микрозвука:
-        // с окном — ближайший реально играемый момент, без окна — конец тишины
-        // плюс случайный интервал.
-        val triggerTimeMs = if (window != null) {
-            MicrosoundQuietHoursConflictCalculator.nextPlayableEpochMs(
-                candidateEpochMs = windowedTriggerMs,
-                quietHours = quietHours,
-                window = window,
-                zoneId = zoneId
-            ) ?: run {
-                cancelFake(context)
-                Log.e(
-                    TAG,
-                    "Фейк-включение колонки: внутри окна нет момента вне часов тишины — " +
-                        "сигнал не планируется до изменения настроек"
-                )
-                return -1L
-            }
-        } else {
-            QuietHoursCalculator.shiftIfWithinQuietHours(
-                triggerEpochMs = windowedTriggerMs,
-                settings = quietHours,
-                minIntervalMinutes = settings.fakeMinIntervalMinutes,
-                maxIntervalMinutes = settings.fakeMaxIntervalMinutes,
-                zoneId = zoneId
-            )
-        }
-        if (triggerTimeMs != windowedTriggerMs) {
-            Log.i(
-                TAG,
-                "Фейк-включение колонки: время попало в часы тишины, " +
-                    "сдвинуто с $windowedTriggerMs на $triggerTimeMs"
-            )
-        }
         val pendingIntent = createFakePendingIntent(context, triggerTimeMs)
         val mode = PlatformCompat.scheduleMicrosoundAlarm(context, triggerTimeMs, pendingIntent)
 
@@ -272,11 +153,99 @@ object MicrosoundScheduler {
                 "Фейк-включение колонки НЕ запланировано на $triggerTimeMs: точное и " +
                     "неточное планирование недоступны, следующего срабатывания не будет"
             )
+            return -1L
         } else {
             Log.i(
                 TAG,
                 "Фейк-включение колонки запланировано на $triggerTimeMs " +
                     "(через $intervalMin мин, режим: $mode)"
+            )
+        }
+        return triggerTimeMs
+    }
+
+    /**
+     * Общий порядок расчёта следующего срабатывания для обычного микрозвука и фейка:
+     * случайный интервал min..max -> обрезка окном микрозвука -> глобальные «Часы тишины».
+     * Возвращает `null`, если окно целиком лежит в тишине (старый сигнал отменён).
+     */
+    private suspend fun computeNextTriggerTime(
+        label: String,
+        fromTimestampMs: Long,
+        minIntervalMinutes: Int,
+        maxIntervalMinutes: Int,
+        window: MicrosoundWindow?,
+        onFullConflict: () -> Unit
+    ): Long? {
+        val zoneId = ZoneId.systemDefault()
+        val quietHours = loadQuietHoursSettings()
+        val rawTriggerMs = MicrosoundCalculator.calculateNextTriggerTime(
+            nowEpochMs = fromTimestampMs,
+            minMinutes = minIntervalMinutes,
+            maxMinutes = maxIntervalMinutes
+        )
+
+        // Этап 4: глобальные «Часы тишины» ВСЕГДА важнее собственного окна.
+        // Окно, целиком лежащее в тишине, не даст ни одного срабатывания,
+        // пока настройки не изменятся: сигнал не ставим вовсе.
+        if (window != null &&
+            MicrosoundQuietHoursConflictCalculator.conflict(quietHours, window) ==
+            MicrosoundQuietHoursConflict.FULL
+        ) {
+            onFullConflict()
+            Log.i(
+                TAG,
+                "$label: окно работы ${window.startMinuteOfDay}-${window.endMinuteOfDay} " +
+                    "целиком попадает в часы тишины — сигнал не планируется до изменения настроек"
+            )
+            return null
+        }
+
+        // Собственное окно работы: время вне окна переносится на начало следующего окна.
+        val windowedTriggerMs = MicrosoundWindowCalculator.clipToWindow(
+            candidateEpochMs = rawTriggerMs,
+            window = window,
+            zoneId = zoneId
+        )
+        if (windowedTriggerMs != rawTriggerMs) {
+            Log.i(
+                TAG,
+                "$label: время $rawTriggerMs вне окна работы " +
+                    "(${window?.startMinuteOfDay}-${window?.endMinuteOfDay}), " +
+                    "перенесено на начало следующего окна $windowedTriggerMs"
+            )
+        }
+
+        // Глобальные «Часы тишины»: с окном — ближайший реально играемый момент,
+        // без окна — конец тишины плюс случайный интервал min..max.
+        val triggerTimeMs = if (window != null) {
+            MicrosoundQuietHoursConflictCalculator.nextPlayableEpochMs(
+                candidateEpochMs = windowedTriggerMs,
+                quietHours = quietHours,
+                window = window,
+                zoneId = zoneId
+            ) ?: run {
+                onFullConflict()
+                Log.e(
+                    TAG,
+                    "$label: внутри окна нет момента вне часов тишины — " +
+                        "сигнал не планируется до изменения настроек"
+                )
+                return null
+            }
+        } else {
+            QuietHoursCalculator.shiftIfWithinQuietHours(
+                triggerEpochMs = windowedTriggerMs,
+                settings = quietHours,
+                minIntervalMinutes = minIntervalMinutes,
+                maxIntervalMinutes = maxIntervalMinutes,
+                zoneId = zoneId
+            )
+        }
+        if (triggerTimeMs != windowedTriggerMs) {
+            Log.i(
+                TAG,
+                "$label: время попало в часы тишины, сдвинуто с $windowedTriggerMs на $triggerTimeMs"
             )
         }
         return triggerTimeMs
@@ -310,6 +279,8 @@ object MicrosoundScheduler {
     suspend fun rescheduleFake(context: Context) {
         try {
             scheduleNextFake(context)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Ошибка перепланирования фейк-включения колонки: ${e.message}", e)
         }
@@ -319,21 +290,36 @@ object MicrosoundScheduler {
      * Перепланировать все активные микрозвуки (например, после перезагрузки или изменения настроек).
      */
     suspend fun rescheduleAll(context: Context) {
-        try {
-            val db = VibraTunerApplication.instance.database
-            val enabledList = db.microsoundDao().getEnabledMicrosounds()
-            Log.i(TAG, "Перепланирование активных микрозвуков: ${enabledList.size} шт.")
-            for (microsound in enabledList) {
-                scheduleNext(context, microsound)
+        scheduleMutex.withLock {
+            try {
+                val dao = VibraTunerApplication.instance.database.microsoundDao()
+                val enabledList = dao.getEnabledMicrosounds()
+                Log.i(TAG, "Перепланирование активных микрозвуков: ${enabledList.size} шт.")
+                for (microsound in enabledList) {
+                    // После обновления старые сигналы ещё не имеют identifier.
+                    // Отменяем их только при полном перепланировании: до обновления
+                    // один requestCode мог принадлежать нескольким записям.
+                    cancelExisting(context, microsound.id, legacy = true)
+                    val current = dao.getMicrosoundById(microsound.id)
+                    if (current != null && current.isEnabled) {
+                        scheduleNextLocked(context, current, System.currentTimeMillis())
+                    } else {
+                        cancelExisting(context, microsound.id, legacy = false)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Ошибка перепланирования микрозвуков: ${e.message}", e)
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Ошибка перепланирования микрозвуков: ${e.message}", e)
         }
     }
 
     private suspend fun loadQuietHoursSettings(): QuietHoursSettings {
         return try {
             VibraTunerApplication.instance.preferencesDataStore.quietHoursFlow.first()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Не удалось прочитать часы тишины, микрозвук планируется без сдвига", e)
             QuietHoursSettings()
@@ -343,6 +329,8 @@ object MicrosoundScheduler {
     private suspend fun loadPinnedMicrosoundSettings(): PinnedMicrosoundSettings {
         return try {
             VibraTunerApplication.instance.preferencesDataStore.pinnedMicrosoundFlow.first()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Не удалось прочитать настройки «Включения колонки»", e)
             PinnedMicrosoundSettings()
@@ -369,29 +357,49 @@ object MicrosoundScheduler {
         )
     }
 
-    private fun createPendingIntent(context: Context, microsound: MicrosoundEntity): PendingIntent {
-        val intent = Intent(context, MicrosoundReceiver::class.java).apply {
+    internal fun requestCode(id: Long): Int = REQUEST_CODE_BASE + (id % 5000).toInt()
+
+    // В отличие от extras, identifier участвует в сравнении PendingIntent.
+    internal fun identifier(id: Long): String = "microsound:$id"
+
+    private fun alarmIntent(context: Context, id: Long): Intent =
+        Intent(context, MicrosoundReceiver::class.java).apply {
             action = MicrosoundReceiver.ACTION_FIRE_MICROSOUND
-            putExtra(MicrosoundReceiver.EXTRA_MICROSOUND_ID, microsound.id)
-            putExtra(MicrosoundReceiver.EXTRA_URI, microsound.uri)
-            putExtra(MicrosoundReceiver.EXTRA_GAIN, microsound.gain)
-            putExtra(MicrosoundReceiver.EXTRA_NAME, displayName(context, microsound))
+            PlatformCompat.setAlarmIdentity(this, MicrosoundScheduler.identifier(id))
+            putExtra(MicrosoundReceiver.EXTRA_MICROSOUND_ID, id)
         }
-        val requestCode = (REQUEST_CODE_BASE + (microsound.id % 5000)).toInt()
-        return PendingIntent.getBroadcast(
+
+    private fun createPendingIntent(context: Context, microsoundId: Long): PendingIntent =
+        PendingIntent.getBroadcast(
             context,
-            requestCode,
-            intent,
+            requestCode(microsoundId),
+            alarmIntent(context, microsoundId),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+
+    private fun cancelExisting(context: Context, id: Long, legacy: Boolean) {
+        val intent = alarmIntent(context, id)
+        if (legacy) PlatformCompat.setAlarmIdentity(intent, null)
+        val existing = PendingIntent.getBroadcast(
+            context,
+            requestCode(id),
+            intent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        ) ?: return
+        PlatformCompat.cancelAlarmSafely(context, existing)
     }
 
     /**
      * Отображаемое имя микрозвука для уведомления: у встроенного — строка из
      * каталога (strings.xml), у своего файла — прежнее сохранённое название.
      */
-    private fun displayName(context: Context, microsound: MicrosoundEntity): String {
+    internal fun displayName(context: Context, microsound: MicrosoundEntity): String {
+        if (!BuiltinMicrosoundCatalog.hasBuiltinPrefix(microsound.uri)) {
+            return microsound.toSoundSource().displayName
+        }
         val builtin = BuiltinMicrosoundCatalog.findByStored(microsound.uri)
-        return builtin?.let { context.getString(it.nameRes) } ?: microsound.title
+        return AppLocale.localizedContext(context).getString(
+            builtin?.nameRes ?: R.string.microsounds_builtin_unknown
+        )
     }
 }

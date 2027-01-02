@@ -13,7 +13,6 @@ import com.personal.vibratuner.audio.eq.EqualizerPlayer
 import com.personal.vibratuner.audio.eq.EqualizerSettings
 import com.personal.vibratuner.audio.eq.LoudnessEnhancerEffect
 import com.personal.vibratuner.audio.volume.SystemVolumeController
-import com.personal.vibratuner.audio.volume.TimeSource
 import com.personal.vibratuner.audio.volume.VolumeBackend
 import com.personal.vibratuner.audio.volume.VolumeBackupEntry
 import com.personal.vibratuner.audio.volume.VolumeBackupStore
@@ -21,6 +20,7 @@ import com.personal.vibratuner.data.local.datastore.EqualizerSettingsStore
 import com.personal.vibratuner.data.local.db.TrackEntity
 import com.personal.vibratuner.data.repository.EqualizerRepository
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
@@ -46,6 +46,7 @@ import org.junit.Test
  * паузы, немедленный возврат громкости при уничтожении сервиса и восстановление
  * после смерти процесса. Robolectric и новые библиотеки не используются.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class EqualizerIntegrationTest {
 
     // ------------------------------------------------------------------
@@ -110,6 +111,7 @@ class EqualizerIntegrationTest {
         var isReleased: Boolean = false
             private set
         var onSpeed: ((FakeEqualizerPlayer) -> Unit)? = null
+        var echoMs = 0
 
         private val listeners = mutableListOf<AudioSessionIdListener>()
 
@@ -211,8 +213,6 @@ class EqualizerIntegrationTest {
             backupStore = backupStore,
             streams = setOf(STREAM),
             scope = scope,
-            graceMs = SystemVolumeController.RESTORE_GRACE_MS,
-            timeSource = TimeSource { scope.testScheduler.currentTime }
         )
 
         val musicPlayer = FakeEqualizerPlayer(audioSessionId = 41, label = "music")
@@ -222,18 +222,18 @@ class EqualizerIntegrationTest {
         var alarmGain: Float? = null
 
         init {
-            engine.attach(musicPlayer)
-            engine.attach(microsoundPlayer)
+            // Эквалайзер подключается только к музыкальному плееру; микрозвуки не обрабатываются.
+            engine.attach(musicPlayer) { musicPlayer.echoMs = it }
         }
 
         /** Та же связка, что в сервисе: settings + appIsAudible → engine + controller. */
         fun startSettingsFlow(scope: CoroutineScope) {
             scope.launch {
-                combine(repository.settings, coordinator.appIsAudible) { settings, audible ->
+                combine(repository.settings, coordinator.appIsAudible, coordinator.currentSound) { settings, audible, _ ->
                     settings to audible
                 }.collect { (settings, audible) ->
                     engine.apply(settings)
-                    controller.update(settings, audible)
+                    controller.update(settings, audible, (coordinator.state as? CoordinatorState.MicroSoundActive)?.gain ?: alarmGain)
                 }
             }
         }
@@ -248,14 +248,13 @@ class EqualizerIntegrationTest {
             ).music
         }
 
-        /** Точка «старт микрозвука»: своё усиление относительно громкости сеанса. */
+        /** Процент применяется в контроллере, микрозвук звучит без второго ослабления. */
         fun applyMicrosoundVolume(
-            ownGain: Float,
             settings: EqualizerSettings = equalizerStore.lastSaved
         ) {
             microsoundPlayer.volume = VolumeCalculator.effectiveVolumes(
                 sessionVolume = alarmGain ?: VolumeCalculator.NEUTRAL_GAIN,
-                microsoundVolume = ownGain,
+                microsoundVolume = VolumeCalculator.NEUTRAL_GAIN,
                 duckingFactor = VolumeCalculator.NEUTRAL_GAIN,
                 settings = settings
             ).microsound
@@ -274,6 +273,24 @@ class EqualizerIntegrationTest {
         initialSettings: EqualizerSettings = EqualizerSettings.DEFAULT
     ): Wiring = Wiring(this, initialSettings).also { it.startSettingsFlow(backgroundScope) }
 
+    @Test
+    fun equalizerOnlyAffectsTracksAndNeverMicrosounds() = runTest {
+        val w = wiring(EqualizerSettings(enabled = true, bassPercent = 60, overboostPercent = 100, speed = 2f, echoDelayMs = 200))
+        testScheduler.runCurrent()
+        assertEquals(200, w.musicPlayer.echoMs)
+        assertEquals(2f, w.musicPlayer.speed, 0f)
+        assertEquals("Эффекты созданы только для музыкального плеера", 2, w.factory.liveEffects)
+        assertEquals(0, w.microsoundPlayer.echoMs)
+        assertEquals(1f, w.microsoundPlayer.speed, 0f)
+        w.repository.setEchoDelayMs(350)
+        w.repository.setSpeed(1.5f)
+        testScheduler.runCurrent()
+        assertEquals(350, w.musicPlayer.echoMs)
+        assertEquals(1.5f, w.musicPlayer.speed, 0f)
+        assertEquals(0, w.microsoundPlayer.echoMs)
+        assertEquals(1f, w.microsoundPlayer.speed, 0f)
+    }
+
     // ------------------------------------------------------------------
     // 1. Сбои и быстрые переключения
     // ------------------------------------------------------------------
@@ -290,14 +307,13 @@ class EqualizerIntegrationTest {
             backupStore = store,
             streams = setOf(3),
             scope = this,
-            timeSource = TimeSource { testScheduler.currentTime }
         )
         val player = FakeEqualizerPlayer(audioSessionId = 5)
 
         engine.apply(ENGINE_SETTINGS)
         engine.attach(player) // создание эффектов бросает — движок не падает
         coordinator.processEvent(CoordinatorEvent.UserPlay(sampleTrack))
-        controller.update(ENGINE_SETTINGS, coordinator.appIsAudible.value)
+        controller.update(ENGINE_SETTINGS, coordinator.appIsAudible.value, scheduledLevel = 1f)
         testScheduler.runCurrent()
 
         assertEquals("Скорость всё равно применена", 2.0f, player.speed, 0.001f)
@@ -318,7 +334,6 @@ class EqualizerIntegrationTest {
             backupStore = store,
             streams = setOf(3),
             scope = this,
-            timeSource = TimeSource { testScheduler.currentTime }
         )
         val player = FakeEqualizerPlayer(audioSessionId = 5)
         engine.apply(ENGINE_SETTINGS)
@@ -326,7 +341,7 @@ class EqualizerIntegrationTest {
         coordinator.processEvent(CoordinatorEvent.UserPlay(sampleTrack))
 
         backend.throwOnMax = true
-        controller.update(ENGINE_SETTINGS, coordinator.appIsAudible.value)
+        controller.update(ENGINE_SETTINGS, coordinator.appIsAudible.value, scheduledLevel = 1f)
         testScheduler.runCurrent()
 
         assertEquals("Эффекты применены, несмотря на сбой громкости", 2, factory.liveEffects)
@@ -336,9 +351,9 @@ class EqualizerIntegrationTest {
 
         // Подъём прошёл, но setVolume падает при возврате — исключение гасится.
         backend.throwOnMax = false
-        controller.update(ENGINE_SETTINGS, false)
+        controller.update(ENGINE_SETTINGS, false, scheduledLevel = 1f)
         testScheduler.runCurrent()
-        controller.update(ENGINE_SETTINGS, true)
+        controller.update(ENGINE_SETTINGS, true, scheduledLevel = 1f)
         testScheduler.runCurrent()
         assertEquals(15, backend.getVolume(3))
         backend.throwOnSet = true
@@ -380,8 +395,7 @@ class EqualizerIntegrationTest {
 
     @Test
     fun rapidToggle50Times_finalStateMatchesLastValue_noEffectLeaks() = runTest {
-        // Сценарий проверяет подъём системной громкости: он ВЫКЛЮЧЕН по умолчанию.
-        val w = wiring(EqualizerSettings(boostSystemVolume = true))
+        val w = wiring()
         testScheduler.runCurrent()
 
         // Музыка играет, эквалайзер ON → системная громкость поднята.
@@ -392,7 +406,7 @@ class EqualizerIntegrationTest {
         w.repository.setBassPercent(50)
         w.repository.setSpeed(2.0f)
         testScheduler.runCurrent()
-        assertEquals(15, w.currentVolume())
+        assertEquals(8, w.currentVolume())
         val volumeBefore = w.musicPlayer.volume
         assertTrue("Эффекты создавались по ходу переключений", w.factory.createdEffects > 0)
 
@@ -406,13 +420,16 @@ class EqualizerIntegrationTest {
         assertEquals("Эффекты освобождены", 0, w.factory.liveEffects)
         assertEquals("Скорость сброшена в 1x", 1.0f, w.musicPlayer.speed, 0.001f)
         assertEquals("Громкость плеера не зависит от переключений", volumeBefore, w.musicPlayer.volume, 0.0001f)
-        assertEquals("Системная громкость возвращена немедленно", 5, w.currentVolume())
+        assertEquals("Режим сеанса не зависит от эффектов", 8, w.currentVolume())
+        w.repository.setScheduledFromMax(false)
+        testScheduler.runCurrent()
+        assertEquals("Переход к уровню Android сразу возвращает громкость", 5, w.currentVolume())
 
-        // Завершаем цикл включением: ровно один комплект эффектов на каждый плеер.
+        // Завершаем цикл включением: ровно один комплект эффектов на музыкальный плеер.
         w.repository.setEnabled(true)
         testScheduler.runCurrent()
         assertTrue(w.equalizerStore.lastSaved.enabled)
-        assertEquals("По два живых эффекта (полосы + перегруз) на каждый из двух плееров", 4, w.factory.liveEffects)
+        assertEquals("Два живых эффекта (полосы + перегруз) только для музыкального плеера", 2, w.factory.liveEffects)
         assertEquals(2.0f, w.musicPlayer.speed, 0.001f)
         assertEquals(volumeBefore, w.musicPlayer.volume, 0.0001f)
     }
@@ -423,17 +440,17 @@ class EqualizerIntegrationTest {
 
     @Test
     fun microsoundDuringSilentWindow_priorityPreserved_volumeReboostedAndRestored() = runTest {
-        val w = wiring(EqualizerSettings(enabled = true, bassPercent = 60, boostSystemVolume = true))
+        val w = wiring(EqualizerSettings(enabled = true, bassPercent = 60))
         testScheduler.runCurrent()
         w.alarmGain = 0.8f
         w.applyMusicVolume()
         w.coordinator.processEvent(CoordinatorEvent.UserPlay(sampleTrack))
         testScheduler.runCurrent()
-        assertEquals("Музыка сеанса: громкость = 0.8", 0.8f, w.musicPlayer.volume, 0.001f)
-        assertEquals("Эквалайзер ON и звук: системная громкость максимальна", 15, w.currentVolume())
+        assertEquals("Сеанс без повторного ослабления", 1f, w.musicPlayer.volume, 0.001f)
+        assertEquals("Сеанс 80% на шкале из 15", 12, w.currentVolume())
 
         // Окно тишины: плеер продолжает играть с усилением 0, но приложение не
-        // слышно → через grace возвращается уровень пользователя (системную
+        // слышно → сразу возвращается уровень пользователя (системную
         // громкость поднимает только реально слышимый звук).
         w.coordinator.processEvent(
             CoordinatorEvent.TriggerChoppyPause(
@@ -445,16 +462,13 @@ class EqualizerIntegrationTest {
         testScheduler.runCurrent()
         assertEquals("Окно тишины не убирает музыку из currentSound", CurrentSoundKind.MUSIC, w.coordinator.currentSound.value?.kind)
         assertFalse("Но приложение не слышно", w.coordinator.appIsAudible.value)
-        assertEquals("Во время grace громкость ещё наша", 15, w.currentVolume())
-        testScheduler.advanceTimeBy(SystemVolumeController.RESTORE_GRACE_MS)
-        testScheduler.runCurrent()
-        assertEquals("После grace — уровень пользователя", 5, w.currentVolume())
+        assertEquals("На время тишины возвращается уровень пользователя", 5, w.currentVolume())
 
         // Микрозвук во время окна тишины: приоритет MICROSOUND сохранён.
-        w.applyMicrosoundVolume(ownGain = 0.5f)
+        w.applyMicrosoundVolume()
         assertEquals(
-            "Микрозвук относительно громкости сеанса: 0.8 × 0.5",
-            0.4f,
+            "Микрозвук не зависит от сеанса",
+            1f,
             w.microsoundPlayer.volume,
             0.001f
         )
@@ -468,7 +482,7 @@ class EqualizerIntegrationTest {
         )
         testScheduler.runCurrent()
         assertTrue(w.coordinator.state is CoordinatorState.MicroSoundActive)
-        assertEquals("Микрозвук снова поднял системную громкость", 15, w.currentVolume())
+        assertEquals("Микрозвук 50% на шкале из 15", 8, w.currentVolume())
 
         // Микрозвук закончился: окно тишины отменено, музыка снова звучит.
         w.coordinator.processEvent(CoordinatorEvent.MicroSoundCompleted(testScheduler.currentTime))
@@ -477,12 +491,10 @@ class EqualizerIntegrationTest {
             "После микрозвука музыка играет, а не ждёт остаток окна",
             w.coordinator.state is CoordinatorState.MusicPlaying
         )
-        assertEquals("Звук снова играет → громкость поднята", 15, w.currentVolume())
+        assertEquals("После микрозвука возвращается уровень сеанса", 12, w.currentVolume())
 
-        // Пользовательская пауза: возврат после grace, эффекты живы.
+        // Пользовательская пауза: немедленный возврат, эффекты живы.
         w.coordinator.processEvent(CoordinatorEvent.UserPause)
-        testScheduler.runCurrent()
-        testScheduler.advanceTimeBy(SystemVolumeController.RESTORE_GRACE_MS)
         testScheduler.runCurrent()
         assertEquals(5, w.currentVolume())
         assertTrue("Эффекты не освобождены паузой", w.factory.liveEffects > 0)
@@ -495,9 +507,10 @@ class EqualizerIntegrationTest {
     @Test
     fun serviceDestroyedWhileBoosted_restoresImmediatelyAndReleasesEffects() = runTest {
         val w = wiring(
-            EqualizerSettings(enabled = true, bassPercent = 60, overboostPercent = 80, boostSystemVolume = true)
+            EqualizerSettings(enabled = true, bassPercent = 60, overboostPercent = 80)
         )
         testScheduler.runCurrent()
+        w.alarmGain = 1.0f
         w.coordinator.processEvent(CoordinatorEvent.UserPlay(sampleTrack))
         testScheduler.runCurrent()
         assertEquals(15, w.currentVolume())
@@ -515,8 +528,9 @@ class EqualizerIntegrationTest {
 
     @Test
     fun appKilledWhileBoosted_recoveryOnNextStartRestoresSystemVolume() = runTest {
-        val w = wiring(EqualizerSettings(enabled = true, bassPercent = 60, boostSystemVolume = true))
+        val w = wiring(EqualizerSettings(enabled = true, bassPercent = 60))
         testScheduler.runCurrent()
+        w.alarmGain = 1.0f
         w.coordinator.processEvent(CoordinatorEvent.UserPlay(sampleTrack))
         testScheduler.runCurrent()
         assertEquals(15, w.currentVolume())
@@ -534,7 +548,6 @@ class EqualizerIntegrationTest {
             backupStore = persisted,
             streams = emptySet(),
             scope = this,
-            timeSource = TimeSource { testScheduler.currentTime }
         )
 
         // Тот же вход, что Application/onCreate сервиса/BOOT_COMPLETED.
@@ -556,7 +569,7 @@ class EqualizerIntegrationTest {
 
         w.applyMusicVolume()
         w.applyMusicVolume() // смена трека: повторное применение не удваивает и не теряет gain
-        assertEquals("0.6, а не 0.36 и не 1.0", 0.6f, w.musicPlayer.volume, 0.001f)
+        assertEquals("Громкость плеера остаётся нейтральной", 1f, w.musicPlayer.volume, 0.001f)
 
         w.repository.setEnabled(true)
         w.repository.setOverboostPercent(200)
@@ -565,19 +578,19 @@ class EqualizerIntegrationTest {
         w.applyMusicVolume() // даже если громкость переприменили после настроек
         assertEquals(
             "Эквалайзер ON не меняет player.volume (перегруз — только LoudnessEnhancer)",
-            0.6f,
+            1f,
             w.musicPlayer.volume,
             0.001f
         )
 
-        w.applyMicrosoundVolume(ownGain = 0.5f)
-        assertEquals("Микрозвук сеанса: 0.6 × 0.5", 0.3f, w.microsoundPlayer.volume, 0.001f)
+        w.applyMicrosoundVolume()
+        assertEquals("Микрозвук сеанса без повторного ослабления", 1f, w.microsoundPlayer.volume, 0.001f)
 
         w.alarmGain = null
         w.applyMusicVolume()
-        w.applyMicrosoundVolume(ownGain = 0.5f)
+        w.applyMicrosoundVolume()
         assertEquals("Ручная музыка: полная громкость", 1.0f, w.musicPlayer.volume, 0.001f)
-        assertEquals("Микрозвук вне сеанса: только своё усиление", 0.5f, w.microsoundPlayer.volume, 0.001f)
+        assertEquals("Микрозвук вне сеанса без повторного ослабления", 1f, w.microsoundPlayer.volume, 0.001f)
 
         // Выключение эквалайзера не трогает громкость плеера и сразу снимает подъём.
         w.repository.setEnabled(false)
@@ -594,8 +607,7 @@ class EqualizerIntegrationTest {
             bassPercent = 40,
             treblePercent = 30,
             overboostPercent = 100,
-            speed = 2.0f,
-            boostSystemVolume = true
+            speed = 2.0f
         )
         val repository = EqualizerRepository(FakeEqualizerStore(stored))
         val settings = repository.settings.first()
@@ -621,10 +633,7 @@ class EqualizerIntegrationTest {
             enabled = true,
             bassPercent = 50,
             overboostPercent = 100,
-            speed = 2.0f,
-            // Сценарии ниже проверяют именно подъём системной громкости:
-            // по умолчанию (по требованию пользователя) он ВЫКЛЮЧЕН.
-            boostSystemVolume = true
+            speed = 2.0f
         )
     }
 }

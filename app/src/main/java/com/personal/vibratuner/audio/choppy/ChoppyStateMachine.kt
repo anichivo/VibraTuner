@@ -29,7 +29,8 @@ sealed interface ChoppyEvent {
     data class Configure(
         val enabled: Boolean,
         val playIntervalMs: Long,
-        val pauseIntervalMs: Long
+        val pauseIntervalMs: Long,
+        val musicPlaying: Boolean
     ) : ChoppyEvent
 
     object PlaybackStarted : ChoppyEvent
@@ -83,7 +84,9 @@ class ChoppyStateMachine(
                 if (!isEnabled) {
                     ChoppyState.Disabled to emptyList()
                 } else if (current is ChoppyState.Disabled) {
-                    ChoppyState.PausedByUser(0L) to emptyList()
+                    // При включении режима посреди трека нового PlaybackStarted не будет.
+                    val initial = if (event.musicPlaying) ChoppyState.Playing(0L) else ChoppyState.PausedByUser(0L)
+                    initial to emptyList()
                 } else {
                     current to emptyList()
                 }

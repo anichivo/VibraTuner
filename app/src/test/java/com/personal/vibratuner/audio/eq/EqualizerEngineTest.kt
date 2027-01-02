@@ -19,6 +19,7 @@ class EqualizerEngineTest {
         var failLoudness = false
         var equalizerThrowsOnSetBandLevel = false
         var bandRange: IntRange = -1500..1500
+        var numberOfBands: Int = 5
 
         var liveEffectCount = 0
             private set
@@ -44,7 +45,7 @@ class EqualizerEngineTest {
     private class FakeEqualizerEffect(
         private val factory: FakeAudioEffectsFactory
     ) : EqualizerEffect {
-        override val numberOfBands: Int = 5
+        override val numberOfBands: Int get() = factory.numberOfBands
         var enabled: Boolean? = null
         var released = 0
             private set
@@ -129,6 +130,26 @@ class EqualizerEngineTest {
         EqualizerEngine(factory, log)
 
     // --- Тесты ---
+
+    @Test
+    fun echoFollowsBothSwitchesEvenBeforeAudioSessionAndStopsOnDetach() {
+        val engine = engine(FakeAudioEffectsFactory())
+        val player = FakeEqualizerPlayer()
+        val settings = EqualizerSettings(enabled = true, echoDelayMs = 200)
+        engine.apply(settings)
+        var delay = 0
+        engine.attach(player) { delay = it }
+        assertEquals(200, delay)
+        engine.apply(settings.copy(echoDelayMs = 153, speed = 4f))
+        assertEquals(153, delay)
+        engine.apply(settings.copy(echoDelayMs = 0))
+        assertEquals(0, delay)
+        engine.apply(settings.copy(enabled = false))
+        assertEquals(0, delay)
+        engine.apply(settings)
+        engine.detach(player)
+        assertEquals(0, delay)
+    }
 
     @Test
     fun attach_appliesCurrentSettings_whenSessionAvailable() {
@@ -421,5 +442,60 @@ class EqualizerEngineTest {
 
         assertEquals(1, factory.equalizers.size)
         assertEquals(1, player.listenerCount)
+    }
+
+    @Test
+    fun bypass_disablesEffectsSpeedAndEcho_andRestoresWhenCleared() {
+        val factory = FakeAudioEffectsFactory()
+        val e = engine(factory)
+        val player = FakeEqualizerPlayer().apply { audioSessionId = 15 }
+        var echoDelay = 0
+        val settings = EqualizerSettings(
+            enabled = true,
+            bassPercent = 60,
+            overboostPercent = 100,
+            speed = 2.0f,
+            echoDelayMs = 250
+        )
+        e.apply(settings)
+        e.attach(player) { echoDelay = it }
+        assertEquals(2, factory.liveEffectCount)
+        assertEquals(2.0f, player.lastSpeed ?: 0f, 0.001f)
+        assertEquals(250, echoDelay)
+
+        // Обход (предпрослушивание микрозвука): все эффекты и скорость сброшены.
+        e.setBypassed(true)
+        assertEquals(0, factory.liveEffectCount)
+        assertEquals(1.0f, player.lastSpeed ?: 0f, 0.001f)
+        assertEquals(1.0f, player.lastPitch ?: 0f, 0.001f)
+        assertEquals(0, echoDelay)
+
+        // Обновление настроек во время обхода запоминается, но эффекты не включаются.
+        e.apply(settings.copy(speed = 1.5f, echoDelayMs = 300))
+        assertEquals(0, factory.liveEffectCount)
+        assertEquals(1.0f, player.lastSpeed ?: 0f, 0.001f)
+        assertEquals(0, echoDelay)
+
+        // Снятие обхода возвращает актуальные настройки.
+        e.setBypassed(false)
+        assertEquals(2, factory.liveEffectCount)
+        assertEquals(1.5f, player.lastSpeed ?: 0f, 0.001f)
+        assertEquals(1.5f, player.lastPitch ?: 0f, 0.001f)
+        assertEquals(300, echoDelay)
+    }
+
+    @Test
+    fun zeroBandsEqualizer_disablesSafelyWithoutCrash() {
+        val factory = FakeAudioEffectsFactory().apply { numberOfBands = 0 }
+        val e = engine(factory)
+        val player = FakeEqualizerPlayer().apply { audioSessionId = 4 }
+        e.apply(EqualizerSettings(enabled = true, bassPercent = 80, overboostPercent = 100))
+
+        e.attach(player)
+
+        assertEquals(1, factory.equalizers.size)
+        assertFalse(factory.equalizers[0].enabled ?: true)
+        assertTrue(factory.equalizers[0].bandLevels.isEmpty())
+        assertTrue(factory.loudnessEnhancers[0].enabled ?: false)
     }
 }

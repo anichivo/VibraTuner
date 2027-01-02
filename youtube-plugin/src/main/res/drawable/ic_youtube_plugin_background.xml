@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- icon-youtube-2026.svg: 512 visible units (72 dp) plus 128 units of bleed on each edge. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="768"
+    android:viewportHeight="768">
+    <group android:translateX="128" android:translateY="128">
+        <path
+            android:pathData="M-128,-128H640V640H-128Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="radial"
+                        android:centerX="256" android:centerY="218"
+                        android:gradientRadius="314">
+                        <item android:offset="0" android:color="#403632" />
+                        <item android:offset="0.55" android:color="#212125" />
+                        <item android:offset="1" android:color="#111114" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+</vector>

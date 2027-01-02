@@ -66,6 +66,8 @@ private val AppDarkColorScheme = darkColorScheme(
     scrim = Scrim
 )
 
+private val DefaultAppDimens = AppDimens()
+
 @Composable
 fun VibraTunerTheme(
     content: @Composable () -> Unit
@@ -81,10 +83,8 @@ fun VibraTunerTheme(
         }
     }
 
-    val dimens = AppDimens()
-
     CompositionLocalProvider(
-        LocalAppDimens provides dimens
+        LocalAppDimens provides DefaultAppDimens
     ) {
         MaterialTheme(
             colorScheme = AppDarkColorScheme,

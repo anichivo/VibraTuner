@@ -1,8 +1,8 @@
 package com.personal.vibratuner.ui.microsounds
 
 import android.net.Uri
-import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -15,11 +15,12 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -27,28 +28,21 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
-import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -58,19 +52,24 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.personal.vibratuner.R
+import com.personal.vibratuner.audio.microsound.BuiltinMicrosound
 import com.personal.vibratuner.audio.microsound.BuiltinMicrosoundCatalog
 import com.personal.vibratuner.audio.microsound.MicrosoundIntervalRule
 import com.personal.vibratuner.audio.microsound.MicrosoundQuietHoursConflict
@@ -80,23 +79,34 @@ import com.personal.vibratuner.audio.microsound.PinnedMicrosoundSettings
 import com.personal.vibratuner.audio.microsound.QuietHoursSettings
 import com.personal.vibratuner.data.local.db.MicrosoundEntity
 import com.personal.vibratuner.data.local.saf.SafTrackImporter
-import com.personal.vibratuner.ui.music.MusicViewModel
 import com.personal.vibratuner.theme.AppTheme
+import com.personal.vibratuner.ui.components.AUDIO_DOCUMENT_MIME_TYPES
 import com.personal.vibratuner.ui.components.AppCard
-import com.personal.vibratuner.ui.components.AppOutlinedButton
+import com.personal.vibratuner.ui.components.AppDeleteMenu
+import com.personal.vibratuner.ui.components.trackPressOffset
 import com.personal.vibratuner.ui.components.AppPrimaryButton
 import com.personal.vibratuner.ui.components.AppTimeValue
-import com.personal.vibratuner.ui.components.EmptyStateView
+import com.personal.vibratuner.ui.components.DialogActions
+import com.personal.vibratuner.ui.components.HelpDialog
 import com.personal.vibratuner.ui.components.HelpIcon
 import com.personal.vibratuner.ui.components.HelpTopic
+import com.personal.vibratuner.ui.components.IntervalInputField
+import com.personal.vibratuner.ui.components.ScheduleBluetoothStatus
+import com.personal.vibratuner.ui.components.ScheduledVolume
 import com.personal.vibratuner.ui.components.SoundPickerDialog
 import com.personal.vibratuner.ui.components.SoundPickerItem
 import com.personal.vibratuner.ui.components.SoundPreviewState
 import com.personal.vibratuner.ui.components.TimePickerSheet
+import com.personal.vibratuner.ui.components.appSwitchColors
 import com.personal.vibratuner.ui.components.dismissKeyboardOnTapOutside
 import com.personal.vibratuner.ui.components.formatTimeOfDay
+import com.personal.vibratuner.ui.components.launchSafely
 import com.personal.vibratuner.ui.components.rememberDoneKeyboardActions
 import com.personal.vibratuner.ui.components.rememberSoundPreview
+import com.personal.vibratuner.ui.music.MusicViewModel
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 fun MicrosoundsScreen(
@@ -109,10 +119,12 @@ fun MicrosoundsScreen(
     playerViewModel: MusicViewModel = viewModel()
 ) {
     val dimens = AppTheme.dimens
-    val microsounds by viewModel.microsounds.collectAsState()
-    val quietHours by viewModel.quietHours.collectAsState()
-    val pinnedMicrosound by viewModel.pinnedMicrosound.collectAsState()
-    val soundPreview = rememberSoundPreview(playerViewModel)
+    val microsoundsState by viewModel.microsounds.collectAsStateWithLifecycle()
+    val microsoundsLoaded = microsoundsState != null
+    val microsounds = microsoundsState.orEmpty()
+    val bluetooth by viewModel.bluetoothConnection.collectAsStateWithLifecycle()
+    val quietHours by viewModel.quietHours.collectAsStateWithLifecycle()
+    val pinnedMicrosound by viewModel.pinnedMicrosound.collectAsStateWithLifecycle()
 
     // Предупреждения о конфликте с «Часами тишины» (этап 4) считаются ЧИСТОЙ
     // функцией из ЖИВЫХ потоков настроек, поэтому появляются и исчезают сразу
@@ -139,24 +151,24 @@ fun MicrosoundsScreen(
     // у пользовательских: тап по карточке открывает окно, а не раскрывает её.
     var isPinnedSettingsOpen by rememberSaveable { mutableStateOf(false) }
     var isFakeSettingsOpen by rememberSaveable { mutableStateOf(false) }
+    val showEmptyState = microsoundsLoaded && microsounds.isEmpty()
+    var showHelp by rememberSaveable(showEmptyState) { mutableStateOf(false) }
+    val help = HelpTopic.MICROSOUNDS
 
-    // Тап по пустому месту экрана снимает фокус с полей интервала и прячет
-    // клавиатуру; фокус также снимается, когда клавиатуру закрыли системой.
-    Box(modifier = modifier.fillMaxSize().dismissKeyboardOnTapOutside()) {
+    val layoutDirection = LocalLayoutDirection.current
+    Box(modifier = modifier.fillMaxSize()) {
         LazyColumn(
             contentPadding = PaddingValues(
                 top = contentPadding.calculateTopPadding() + dimens.spacingMd,
                 bottom = contentPadding.calculateBottomPadding() + dimens.fabListBottomPadding,
-                start = dimens.spacingMd,
-                end = dimens.spacingMd
+                start = contentPadding.calculateStartPadding(layoutDirection) + dimens.spacingMd,
+                end = contentPadding.calculateEndPadding(layoutDirection) + dimens.spacingMd
             ),
             verticalArrangement = Arrangement.spacedBy(dimens.spacingMd),
-            modifier = Modifier
-                .fillMaxSize()
-                .imePadding()
+            modifier = Modifier.fillMaxSize()
         ) {
             // Глобальные «Часы тишины» — всегда вверху экрана
-            item {
+            item(key = "microsounds_quiet_hours", contentType = "quiet_hours") {
                 QuietHoursCard(
                     settings = quietHours,
                     showError = quietHoursError,
@@ -169,8 +181,15 @@ fun MicrosoundsScreen(
                 )
             }
 
+            val connection = bluetooth
+            if (connection?.allowed == false && (pinnedMicrosound.enabled || microsounds.any { it.isEnabled })) {
+                item(key = "microsounds_bluetooth_status", contentType = "bluetooth_status") {
+                    ScheduleBluetoothStatus(connection)
+                }
+            }
+
             // Закреплённый микрозвук — первый в списке микрозвуков
-            item {
+            item(key = "microsounds_pinned", contentType = "microsound_card") {
                 PinnedMicrosoundCard(
                     settings = pinnedMicrosound,
                     quietConflict = pinnedQuietConflict,
@@ -184,7 +203,7 @@ fun MicrosoundsScreen(
             // усиление берутся оттуда), поэтому при выключенном звуке её нет:
             // включить фейк — не больше двух нажатий.
             if (pinnedMicrosound.enabled) {
-                item {
+                item(key = "microsounds_fake", contentType = "microsound_card") {
                     FakePinnedMicrosoundCard(
                         settings = pinnedMicrosound,
                         quietConflict = fakeQuietConflict,
@@ -194,22 +213,27 @@ fun MicrosoundsScreen(
                 }
             }
 
-            if (microsounds.isEmpty()) {
-                item {
-                    EmptyStateView(
-                        icon = Icons.Default.GraphicEq,
-                        title = stringResource(R.string.microsounds_empty_title),
-                        description = stringResource(R.string.microsounds_empty_desc),
-                        actionButton = {
-                            AppPrimaryButton(
-                                text = stringResource(R.string.microsounds_add_btn),
-                                onClick = { isAddingNew = true }
-                            )
-                        }
+            if (showEmptyState) {
+                item(key = "microsounds_empty", contentType = "add_microsound") {
+                    AppPrimaryButton(
+                        text = stringResource(R.string.microsounds_add_btn),
+                        icon = Icons.Default.Add,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { isAddingNew = true }
                     )
                 }
-            } else {
-                items(microsounds, key = { it.id }) { sound ->
+                item(key = "microsounds_help", contentType = "help") {
+                    TextButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { showHelp = true }
+                    ) {
+                        Icon(Icons.Outlined.Info, null, Modifier.size(dimens.helpIconSize))
+                        Spacer(Modifier.width(dimens.spacingSm))
+                        Text(stringResource(help.titleRes))
+                    }
+                }
+            } else if (microsoundsLoaded) {
+                items(microsounds, key = { it.id }, contentType = { "microsound_card" }) { sound ->
                     val quietConflict = if (sound.isEnabled) {
                         MicrosoundQuietHoursConflictCalculator.conflict(quietHours, sound.window)
                     } else {
@@ -228,7 +252,15 @@ fun MicrosoundsScreen(
             }
         }
 
-        // Кнопка добавления (в пустом состоянии кнопка уже есть в EmptyStateView)
+        if (showEmptyState && showHelp) {
+            HelpDialog(
+                title = stringResource(help.titleRes),
+                body = stringResource(help.bodyRes),
+                onDismiss = { showHelp = false }
+            )
+        }
+
+        // В пустом списке уже есть полноширинная кнопка добавления.
         if (microsounds.isNotEmpty()) {
             FloatingActionButton(
                 onClick = { isAddingNew = true },
@@ -236,8 +268,10 @@ fun MicrosoundsScreen(
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(contentPadding)
-                    .padding(dimens.spacingLg)
+                    .padding(
+                        end = contentPadding.calculateEndPadding(layoutDirection) + dimens.spacingLg,
+                        bottom = contentPadding.calculateBottomPadding() + dimens.spacingLg
+                    )
             ) {
                 Icon(
                     imageVector = Icons.Default.Add,
@@ -284,49 +318,54 @@ fun MicrosoundsScreen(
             )
         }
 
-        // Диалог добавления/редактирования
-        if (isAddingNew || editingMicrosound != null) {
-            val target = editingMicrosound
-            MicrosoundEditDialog(
-                initialMicrosound = target,
-                preview = soundPreview,
-                onDismiss = {
-                    isAddingNew = false
-                    editingMicrosoundId = null
-                },
-                onSave = { id, title, uri, gain, minInt, maxInt, window, isEnabled ->
-                    viewModel.saveMicrosound(
-                        id = id,
-                        title = title,
-                        uri = uri,
-                        gain = gain,
-                        minIntervalMinutes = minInt,
-                        maxIntervalMinutes = maxInt,
-                        isEnabled = isEnabled,
-                        window = window
-                    )
-                    isAddingNew = false
-                    editingMicrosoundId = null
-                }
-            )
-        }
+        // Диалог добавления/редактирования и настройки «Включения колонки»:
+        // подписка на предпрослушивание активна только пока открыто окно.
+        if (isAddingNew || editingMicrosound != null || isPinnedSettingsOpen) {
+            val soundPreview = rememberSoundPreview(playerViewModel, isMicrosound = true)
 
-        // Настройки встроенных микрозвуков — в ТОМ ЖЕ модальном контейнере, что
-        // у пользовательского микрозвука: тап по любой карточке открывает окно.
-        // Изменения сохраняются сразу (DataStore), поэтому у окна одна кнопка.
-        if (isPinnedSettingsOpen) {
-            MicrosoundDetailsDialog(
-                title = stringResource(R.string.pinned_microsound_title),
-                onDismiss = { isPinnedSettingsOpen = false }
-            ) {
-                PinnedMicrosoundSettings(
-                    settings = pinnedMicrosound,
+            if (isAddingNew || editingMicrosound != null) {
+                val target = editingMicrosound
+                MicrosoundEditDialog(
+                    initialMicrosound = target,
                     preview = soundPreview,
-                    onFileSelected = viewModel::setPinnedMicrosoundFile,
-                    onSoundSelected = viewModel::setPinnedMicrosoundBuiltinSound,
-                    onGainChange = viewModel::setPinnedMicrosoundGain,
-                    onWindowChange = viewModel::setPinnedMicrosoundWindow
+                    onDismiss = {
+                        isAddingNew = false
+                        editingMicrosoundId = null
+                    },
+                    onSave = { id, title, uri, gain, minInt, maxInt, window, isEnabled ->
+                        viewModel.saveMicrosound(
+                            id = id,
+                            title = title,
+                            uri = uri,
+                            gain = gain,
+                            minIntervalMinutes = minInt,
+                            maxIntervalMinutes = maxInt,
+                            isEnabled = isEnabled,
+                            window = window
+                        )
+                        isAddingNew = false
+                        editingMicrosoundId = null
+                    }
                 )
+            }
+
+            // Настройки встроенных микрозвуков — в ТОМ ЖЕ модальном контейнере, что
+            // у пользовательского микрозвука: тап по любой карточке открывает окно.
+            // Изменения сохраняются сразу (DataStore), поэтому у окна одна кнопка.
+            if (isPinnedSettingsOpen) {
+                MicrosoundDetailsDialog(
+                    title = stringResource(R.string.pinned_microsound_title),
+                    onDismiss = { isPinnedSettingsOpen = false }
+                ) {
+                    PinnedMicrosoundSettings(
+                        settings = pinnedMicrosound,
+                        preview = soundPreview,
+                        onFileSelected = viewModel::setPinnedMicrosoundFile,
+                        onSoundSelected = viewModel::setPinnedMicrosoundBuiltinSound,
+                        onGainChange = viewModel::setPinnedMicrosoundGain,
+                        onWindowChange = viewModel::setPinnedMicrosoundWindow
+                    )
+                }
             }
         }
 
@@ -378,12 +417,7 @@ private fun QuietHoursCard(
             Switch(
                 checked = settings.enabled,
                 onCheckedChange = onEnabledChange,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
-                    checkedTrackColor = MaterialTheme.colorScheme.primary,
-                    uncheckedThumbColor = MaterialTheme.colorScheme.outline,
-                    uncheckedTrackColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                )
+                colors = microsoundSwitchColors()
             )
         }
 
@@ -492,6 +526,33 @@ private fun MicrosoundDetailsDialog(
     )
 }
 
+/** Провайдер файла может быть облачным. При закрытии окна не меняем черновик. */
+@Composable
+private fun rememberMicrosoundPicker(
+    open: Boolean,
+    defaultName: String,
+    onSelected: (String, String) -> Unit
+): ActivityResultLauncher<Array<String>> {
+    val context = LocalContext.current.applicationContext
+    var pending by rememberSaveable { mutableStateOf<Uri?>(null) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
+        pending = it
+    }
+    LaunchedEffect(open, pending) {
+        val uri = pending ?: return@LaunchedEffect
+        if (open) {
+            val name = withContext(Dispatchers.IO) {
+                SafTrackImporter.persistReadAccess(context, uri)
+                SafTrackImporter.queryDisplayName(context, uri)?.takeIf { it.isNotBlank() }
+                    ?: uri.lastPathSegment ?: defaultName
+            }
+            onSelected(uri.toString(), name)
+        }
+        pending = null
+    }
+    return launcher
+}
+
 /**
  * Настройки «Включения колонки» в ОБЩЕМ модальном окне микрозвука: звук
  * (ОБЩЕЕ окно выбора), усиление и собственное окно работы. Показываются только
@@ -511,16 +572,15 @@ private fun PinnedMicrosoundSettings(
     val dimens = AppTheme.dimens
     val defaultFileName = stringResource(R.string.microsounds_default_filename)
 
-    val filePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            SafTrackImporter.takePersistablePermission(context, uri)
-            val displayName = SafTrackImporter.queryDisplayName(context, uri)
-                ?: uri.lastPathSegment
-                ?: defaultFileName
-            onFileSelected(uri.toString(), displayName)
-        }
+    // Черновик импортированного файла живёт только пока открыто окно выбора:
+    // отмена в SoundPickerDialog не меняет сохранённые настройки в DataStore.
+    var importedCustomUri by rememberSaveable { mutableStateOf<String?>(null) }
+    var importedCustomName by rememberSaveable { mutableStateOf<String?>(null) }
+
+    var showSoundPicker by rememberSaveable { mutableStateOf(false) }
+    val filePickerLauncher = rememberMicrosoundPicker(showSoundPicker, defaultFileName) { uri, name ->
+        importedCustomUri = uri
+        importedCustomName = name
     }
 
     var localGain by remember(settings.gain) { mutableFloatStateOf(settings.gain) }
@@ -541,10 +601,6 @@ private fun PinnedMicrosoundSettings(
             settings.window?.endMinuteOfDay ?: MicrosoundWindow.DEFAULT_END_MINUTE_OF_DAY
         )
     }
-
-    // ОБЩЕЕ окно выбора звука (то же, что в редакторе микрозвука и в выборе
-    // мелодии/плейлиста сеанса). Выбор применяется только по «Сохранить».
-    var showSoundPicker by rememberSaveable { mutableStateOf(false) }
 
     // Выбран свой файл (content://) или встроенный звук каталога (`builtin:<id>`).
     val isCustomFileSelected = settings.uri.isNotBlank() &&
@@ -592,24 +648,37 @@ private fun PinnedMicrosoundSettings(
 
             if (showSoundPicker) {
                 SoundPickerDialog(
-                    title = stringResource(R.string.microsound_picker_title),
+                    title = stringResource(R.string.speaker_picker_title),
                     items = microsoundPickerItems(
+                        sounds = BuiltinMicrosoundCatalog.speakerSounds,
                         packageName = context.packageName,
-                        customUri = settings.uri.takeIf { isCustomFileSelected },
-                        customTitle = settings.fileName.ifBlank { defaultFileName }
+                        customUri = importedCustomUri ?: settings.uri.takeIf { isCustomFileSelected },
+                        customTitle = importedCustomName ?: settings.fileName.ifBlank { defaultFileName }
                     ),
                     selectedKey = settings.uri.ifBlank { null },
+                    importedKey = importedCustomUri,
                     emptyText = stringResource(R.string.microsound_picker_empty),
-                    onDismiss = { showSoundPicker = false },
-                    onConfirm = { item ->
+                    onDismiss = {
+                        importedCustomUri = null
+                        importedCustomName = null
                         showSoundPicker = false
-                        // Свой файл уже сохранён ПРЕЖНИМ SAF-потоком — повторно
-                        // не пишем; встроенный звук сохраняется как раньше.
+                    },
+                    onConfirm = { item ->
+                        importedCustomUri = null
+                        importedCustomName = null
+                        showSoundPicker = false
                         if (BuiltinMicrosoundCatalog.hasBuiltinPrefix(item.key)) {
                             onSoundSelected(item.key)
+                        } else {
+                            onFileSelected(item.key, item.title)
                         }
                     },
-                    onImport = { filePickerLauncher.launch(arrayOf("audio/*")) },
+                    onImport = {
+                        filePickerLauncher.launchSafely(
+                            AUDIO_DOCUMENT_MIME_TYPES,
+                            "MicrosoundsScreen"
+                        )
+                    },
                     preview = preview
                 )
             }
@@ -626,25 +695,14 @@ private fun PinnedMicrosoundSettings(
 
         Spacer(modifier = Modifier.height(dimens.spacingMd))
 
-        val gainPercent = (localGain * 100).toInt()
-        Text(
-            text = stringResource(R.string.pinned_microsound_gain, gainPercent),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Slider(
+        ScheduledVolume(
             value = localGain,
             onValueChange = { localGain = it },
-            onValueChangeFinished = { onGainChange(localGain) },
-            valueRange = PinnedMicrosoundSettings.MIN_GAIN..PinnedMicrosoundSettings.MAX_GAIN,
-            colors = SliderDefaults.colors(
-                thumbColor = MaterialTheme.colorScheme.primary,
-                activeTrackColor = MaterialTheme.colorScheme.primary,
-                inactiveTrackColor = MaterialTheme.colorScheme.surfaceVariant
-            )
+            onFinished = { onGainChange(localGain) },
+            min = PinnedMicrosoundSettings.MIN_GAIN
         )
 
-        Spacer(modifier = Modifier.height(dimens.spacingMd))
+        Spacer(modifier = Modifier.height(dimens.spacingSm))
 
         // Окно работы самого «Включения колонки» (Stage 3): тот же компонент,
         // что в редакторе микрозвука и у фейка.
@@ -749,11 +807,12 @@ private fun pinnedSoundLabel(
  */
 @Composable
 private fun microsoundPickerItems(
+    sounds: List<BuiltinMicrosound>,
     packageName: String,
     customUri: String?,
     customTitle: String
 ): List<SoundPickerItem> = buildList {
-    BuiltinMicrosoundCatalog.entries.forEach { sound ->
+    sounds.forEach { sound ->
         val stored = BuiltinMicrosoundCatalog.encode(sound.id)
         add(
             SoundPickerItem(
@@ -815,11 +874,21 @@ private fun FakePinnedMicrosoundSettings(
 ) {
     val dimens = AppTheme.dimens
 
-    var minIntervalText by rememberSaveable(settings.fakeMinIntervalMinutes) {
+    var minIntervalText by rememberSaveable {
         mutableStateOf(settings.fakeMinIntervalMinutes.toString())
     }
-    var maxIntervalText by rememberSaveable(settings.fakeMaxIntervalMinutes) {
+    var maxIntervalText by rememberSaveable {
         mutableStateOf(settings.fakeMaxIntervalMinutes.toString())
+    }
+    LaunchedEffect(settings.fakeMinIntervalMinutes) {
+        if (minIntervalText.toIntOrNull() != settings.fakeMinIntervalMinutes) {
+            minIntervalText = settings.fakeMinIntervalMinutes.toString()
+        }
+    }
+    LaunchedEffect(settings.fakeMaxIntervalMinutes) {
+        if (maxIntervalText.toIntOrNull() != settings.fakeMaxIntervalMinutes) {
+            maxIntervalText = settings.fakeMaxIntervalMinutes.toString()
+        }
     }
 
     // Собственное окно фейка: выключено = «весь день» (ключей в DataStore нет).
@@ -935,53 +1004,26 @@ private fun MicrosoundIntervalFields(
 
         Spacer(modifier = Modifier.height(dimens.spacingXs))
 
+        val maxDigits = MicrosoundIntervalRule.MAX_INTERVAL_MINUTES.toString().length
         Row(
             horizontalArrangement = Arrangement.spacedBy(dimens.spacingSm),
+            verticalAlignment = Alignment.Bottom,
             modifier = Modifier.fillMaxWidth()
         ) {
-            OutlinedTextField(
+            IntervalInputField(
+                label = stringResource(R.string.microsounds_interval_min_label),
                 value = minIntervalText,
-                onValueChange = { value ->
-                    onMinIntervalChange(value.filter { char -> char.isDigit() }.take(4))
-                },
-                label = { Text(stringResource(R.string.microsounds_interval_min_label)) },
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Number,
-                    imeAction = ImeAction.Done
-                ),
+                onValueChange = { onMinIntervalChange(it.filter { char -> char in '0'..'9' }.take(maxDigits)) },
                 keyboardActions = doneActions,
-                singleLine = true,
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = MaterialTheme.colorScheme.primary,
-                    cursorColor = MaterialTheme.colorScheme.primary,
-                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    errorContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                ),
+                minLabelLines = 1,
                 modifier = Modifier.weight(1f)
             )
-
-            OutlinedTextField(
+            IntervalInputField(
+                label = stringResource(R.string.microsounds_interval_max_label),
                 value = maxIntervalText,
-                onValueChange = { value ->
-                    onMaxIntervalChange(value.filter { char -> char.isDigit() }.take(4))
-                },
-                label = { Text(stringResource(R.string.microsounds_interval_max_label)) },
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Number,
-                    imeAction = ImeAction.Done
-                ),
+                onValueChange = { onMaxIntervalChange(it.filter { char -> char in '0'..'9' }.take(maxDigits)) },
                 keyboardActions = doneActions,
-                singleLine = true,
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = MaterialTheme.colorScheme.primary,
-                    cursorColor = MaterialTheme.colorScheme.primary,
-                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    errorContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                ),
+                minLabelLines = 1,
                 modifier = Modifier.weight(1f)
             )
         }
@@ -1009,14 +1051,7 @@ private fun MicrosoundIntervalFields(
  * карточек (`surfaceContainer`, `surfaceContainerHigh`).
  */
 @Composable
-internal fun microsoundSwitchColors() = SwitchDefaults.colors(
-    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
-    checkedTrackColor = MaterialTheme.colorScheme.primary,
-    checkedBorderColor = MaterialTheme.colorScheme.primary,
-    uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant,
-    uncheckedTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-    uncheckedBorderColor = MaterialTheme.colorScheme.outline
-)
+internal fun microsoundSwitchColors() = appSwitchColors()
 
 /**
  * ЕДИНАЯ компактная карточка микрозвука для ВСЕХ типов: «Включение колонки»,
@@ -1051,30 +1086,36 @@ fun MicrosoundCard(
     val dimens = AppTheme.dimens
     val hapticFeedback = LocalHapticFeedback.current
     var menuExpanded by remember { mutableStateOf(false) }
+    var pressOffset by remember { mutableStateOf<Offset?>(null) }
+    var cardSize by remember { mutableStateOf(IntSize.Zero) }
     val longClickLabel = stringResource(R.string.microsounds_card_long_press_label)
     val openSettingsLabel = stringResource(R.string.microsound_card_open_settings)
 
-    Box {
-        AppCard(modifier = modifier.fillMaxWidth()) {
+    Box(modifier = Modifier.onSizeChanged { cardSize = it }) {
+        AppCard(
+            modifier = modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(dimens.radiusMd))
+                .trackPressOffset { pressOffset = it }
+                .combinedClickable(
+                    onClick = onClick,
+                    onClickLabel = openSettingsLabel,
+                    onLongClickLabel = if (onDelete != null) longClickLabel else null,
+                    onLongClick = if (onDelete != null) {
+                        {
+                            hapticFeedback.performHapticFeedback(
+                                HapticFeedbackType.LongPress
+                            )
+                            menuExpanded = true
+                        }
+                    } else {
+                        null
+                    }
+                )
+        ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .combinedClickable(
-                        onClick = onClick,
-                        onClickLabel = openSettingsLabel,
-                        onLongClickLabel = if (onDelete != null) longClickLabel else null,
-                        onLongClick = if (onDelete != null) {
-                            {
-                                hapticFeedback.performHapticFeedback(
-                                    HapticFeedbackType.LongPress
-                                )
-                                menuExpanded = true
-                            }
-                        } else {
-                            null
-                        }
-                    )
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -1128,27 +1169,15 @@ fun MicrosoundCard(
             }
         }
 
-        // Единственный пункт меню — «Удалить». Цвета и типографика из темы.
-        if (onDelete != null) {
-            DropdownMenu(
-                expanded = menuExpanded,
-                onDismissRequest = { menuExpanded = false },
-                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-            ) {
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            text = stringResource(R.string.microsounds_delete),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    },
-                    onClick = {
-                        menuExpanded = false
-                        onDelete()
-                    }
-                )
-            }
+        // Единственный пункт меню — «Удалить». Строится лениво при открытии.
+        if (onDelete != null && menuExpanded) {
+            AppDeleteMenu(
+                label = stringResource(R.string.microsounds_delete),
+                onDismiss = { menuExpanded = false },
+                onDelete = onDelete,
+                anchorOffset = pressOffset,
+                anchorSize = cardSize
+            )
         }
     }
 }
@@ -1156,7 +1185,7 @@ fun MicrosoundCard(
 /** Одна строка ключевых параметров обычного микрозвука. */
 @Composable
 private fun microsoundSummary(microsound: MicrosoundEntity): String {
-    val gainPercent = (microsound.gain * 100).toInt()
+    val gainPercent = stringResource(R.string.scheduled_percent, (microsound.gain * 100).roundToInt())
     val window = microsound.window
     return if (window == null) {
         stringResource(
@@ -1180,7 +1209,7 @@ private fun microsoundSummary(microsound: MicrosoundEntity): String {
 /** Одна строка ключевых параметров «Включения колонки». */
 @Composable
 private fun pinnedSummary(settings: PinnedMicrosoundSettings, soundLabel: String): String {
-    val gainPercent = (settings.gain * 100).toInt()
+    val gainPercent = stringResource(R.string.scheduled_percent, (settings.gain * 100).roundToInt())
     val window = settings.window
     return if (window == null) {
         stringResource(R.string.pinned_microsound_summary, gainPercent, soundLabel)
@@ -1238,7 +1267,9 @@ fun MicrosoundEditDialog(
 
     var title by rememberSaveable { mutableStateOf(initialMicrosound?.title ?: "") }
     var selectedUri by rememberSaveable { mutableStateOf(initialMicrosound?.uri ?: "") }
-    var gain by rememberSaveable { mutableFloatStateOf(initialMicrosound?.gain ?: 0.8f) }
+    var gain by rememberSaveable {
+        mutableFloatStateOf((initialMicrosound?.gain ?: 0.8f).coerceIn(0.05f, 1.0f))
+    }
     var minIntervalText by rememberSaveable {
         mutableStateOf((initialMicrosound?.minIntervalMinutes ?: 60).toString())
     }
@@ -1261,32 +1292,14 @@ fun MicrosoundEditDialog(
     }
     // ОБЩЕЕ окно выбора звука: встроенный каталог и свой файл в одном месте.
     var showSoundPicker by rememberSaveable { mutableStateOf(false) }
+    var importedCustomUri by rememberSaveable { mutableStateOf<String?>(null) }
+    var importedCustomTitle by rememberSaveable { mutableStateOf<String?>(null) }
 
-    // Лаунчер SAF для выбора аудиофайла
-    val filePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            SafTrackImporter.takePersistablePermission(context, uri)
-            selectedUri = uri.toString()
-            var displayName = ""
-            try {
-                context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                        if (nameIndex != -1) {
-                            displayName = cursor.getString(nameIndex) ?: ""
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                // Игнорируем
-            }
-            if (displayName.isBlank()) {
-                displayName = uri.lastPathSegment ?: defaultFileName
-            }
-            title = displayName.substringBeforeLast('.')
-        }
+    // Лаунчер SAF для выбора аудиофайла: обновляет только черновик в окне выбора,
+    // чтобы «Отмена» не изменяла выбранный звук диалога.
+    val filePickerLauncher = rememberMicrosoundPicker(showSoundPicker, defaultFileName) { uri, name ->
+        importedCustomUri = uri
+        importedCustomTitle = name.substringBeforeLast('.').ifBlank { name }
     }
 
     // Валидация
@@ -1365,26 +1378,9 @@ fun MicrosoundEditDialog(
 
                 Spacer(modifier = Modifier.height(dimens.spacingMd))
 
-                // 2. Усиление звука (Gain Slider)
-                val gainPercent = (gain * 100).toInt()
-                Text(
-                    text = stringResource(R.string.microsounds_gain_label, gainPercent),
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
+                ScheduledVolume(value = gain, onValueChange = { gain = it }, min = 0.05f)
 
-                Slider(
-                    value = gain,
-                    onValueChange = { gain = it },
-                    valueRange = 0.05f..1.0f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = MaterialTheme.colorScheme.primary,
-                        activeTrackColor = MaterialTheme.colorScheme.primary,
-                        inactiveTrackColor = MaterialTheme.colorScheme.surfaceVariant
-                    )
-                )
-
-                Spacer(modifier = Modifier.height(dimens.spacingMd))
+                Spacer(modifier = Modifier.height(dimens.spacingSm))
 
                 // 3. Интервалы min-max (общий компонент с фейк-включением колонки)
                 MicrosoundIntervalFields(
@@ -1413,10 +1409,12 @@ fun MicrosoundEditDialog(
             }
         },
         confirmButton = {
-            AppPrimaryButton(
-                text = stringResource(R.string.microsounds_save),
+            DialogActions(
+                cancelLabel = stringResource(R.string.microsounds_cancel),
+                confirmLabel = stringResource(R.string.microsounds_save),
+                onDismiss = onDismiss,
                 enabled = isFormValid,
-                onClick = {
+                onConfirm = {
                     onSave(
                         initialMicrosound?.id ?: 0L,
                         title,
@@ -1430,12 +1428,6 @@ fun MicrosoundEditDialog(
                 }
             )
         },
-        dismissButton = {
-            AppOutlinedButton(
-                text = stringResource(R.string.microsounds_cancel),
-                onClick = onDismiss
-            )
-        },
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
     )
 
@@ -1445,14 +1437,22 @@ fun MicrosoundEditDialog(
         SoundPickerDialog(
             title = stringResource(R.string.microsound_picker_title),
             items = microsoundPickerItems(
+                sounds = BuiltinMicrosoundCatalog.regularSounds,
                 packageName = context.packageName,
-                customUri = selectedUri.takeIf { isCustomFileSelected },
-                customTitle = title.ifBlank { defaultFileName }
+                customUri = importedCustomUri ?: selectedUri.takeIf { isCustomFileSelected },
+                customTitle = importedCustomTitle ?: title.ifBlank { defaultFileName }
             ),
             selectedKey = selectedUri.ifBlank { null },
+            importedKey = importedCustomUri,
             emptyText = stringResource(R.string.microsound_picker_empty),
-            onDismiss = { showSoundPicker = false },
+            onDismiss = {
+                importedCustomUri = null
+                importedCustomTitle = null
+                showSoundPicker = false
+            },
             onConfirm = { item ->
+                importedCustomUri = null
+                importedCustomTitle = null
                 showSoundPicker = false
                 selectedUri = item.key
                 // Название встроенного звука берётся из каталога, поэтому имя
@@ -1463,7 +1463,12 @@ fun MicrosoundEditDialog(
                     item.title
                 }
             },
-            onImport = { filePickerLauncher.launch(arrayOf("audio/*")) },
+            onImport = {
+                filePickerLauncher.launchSafely(
+                    AUDIO_DOCUMENT_MIME_TYPES,
+                    "MicrosoundsScreen"
+                )
+            },
             preview = preview
         )
     }
@@ -1475,6 +1480,7 @@ fun MicrosoundEditDialog(
  */
 @Composable
 private fun microsoundSourceLabel(uri: String, storedTitle: String): String {
+    if (uri.isBlank()) return stringResource(R.string.pinned_microsound_sound_none)
     val builtin = BuiltinMicrosoundCatalog.findByStored(uri)
     return when {
         builtin != null -> stringResource(builtin.nameRes)

@@ -2,23 +2,7 @@ package com.personal.vibratuner.audio
 
 import com.personal.vibratuner.audio.eq.EqualizerSettings
 
-/**
- * Итоговые программные усиления плееров (0.0f–1.0f). Единственная точка,
- * где определяется композиция громкости (часть 5):
- *
- *   громкость музыки   = громкость сеанса × ducking/fade;
- *   громкость микрозвука = громкость сеанса × собственное усиление микрозвука
- *                          × ducking/fade.
- *
- * Громкость сеанса — это `alarms.gain` во время сигнала или текущее усиление
- * ручной музыки вне сеанса; она НИКОГДА не усиливает (0..1). Перегруз
- * эквалайзера сюда НЕ входит: его добавляет только `LoudnessEnhancer`
- * в `EqualizerEngine`, поэтому итоговая громкость = сеанс × перегруз.
- *
- * [settings] намеренно не участвует в расчёте: переключение эквалайзера
- * ОБЯЗАНО менять только эффекты/скорость, но не `player.volume`. Параметр
- * стоит в сигнатуре, чтобы это правило было явным и проверяемым тестом.
- */
+/** Громкость плееров. Уровни сеанса и микрозвука задаются на шкале Android отдельно. */
 object VolumeCalculator {
 
     /** Программные усиления двух плееров сервиса после композиции. */
@@ -42,10 +26,8 @@ object VolumeCalculator {
     }
 
     /**
-     * ЕДИНСТВЕННАЯ функция композиции громкости. [sessionVolume] — громкость
-     * сеанса (0..1; 1.0 — нейтральная, когда сеанса нет), [microsoundVolume] —
-     * собственное усиление микрозвука (0..1; для музыки 1.0), [duckingFactor] —
-     * существующий fade/ducking (0..1; для нарастания сеанса — прогресс 0..1).
+     * Здесь остаются ручное усиление и нарастание. Системные проценты
+     * повторно не умножаются на громкость плеера.
      */
     @Suppress("UNUSED_PARAMETER")
     fun effectiveVolumes(
@@ -59,7 +41,7 @@ object VolumeCalculator {
         val ducking = sanitizeGain(duckingFactor)
         return EffectiveVolumes(
             music = session * ducking,
-            microsound = session * microsound * ducking
+            microsound = microsound * ducking
         )
     }
 
@@ -71,19 +53,23 @@ object VolumeCalculator {
 
     /**
      * Выбор громкости сеанса по источнику запуска:
-     * будильник (alarmGain != null) → усиление сеанса (0..1);
+     * будильник → процент применяется один раз, в Android или в плеере;
      * ручное воспроизведение → текущее усиление музыки (0..1).
      */
     fun calculateTargetMusicGain(
         alarmGain: Float?,
-        currentGain: Float
+        currentGain: Float,
+        settings: EqualizerSettings = EqualizerSettings.DEFAULT
     ): Float {
         return if (alarmGain != null) {
-            calculateAlarmMusicGain(alarmGain)
+            scheduledPlayerGain(alarmGain, settings)
         } else {
             sanitizeGain(currentGain)
         }
     }
+
+    fun scheduledPlayerGain(level: Float, settings: EqualizerSettings): Float =
+        if (settings.scheduledFromMax) NEUTRAL_GAIN else sanitizeGain(level)
 
     /**
      * Прогресс нарастания громкости от 0.0f до 1.0f (это ducking-фактор

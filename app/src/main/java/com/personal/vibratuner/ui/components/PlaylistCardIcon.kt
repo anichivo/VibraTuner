@@ -3,6 +3,7 @@ package com.personal.vibratuner.ui.components
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Log
+import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
@@ -12,6 +13,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.ColorFilter
@@ -19,6 +21,8 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import com.personal.vibratuner.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -41,6 +45,9 @@ import java.io.File
 enum class PlaylistCardIconKind {
     /** Системный плейлист «Любимое»: только встроенное сердечко. */
     FAVORITES,
+
+    /** Виртуальный плейлист «Созданные треки»: встроенная иконка Material Symbols Outlined. */
+    GENERATED,
 
     /** Добавленная копия каталога «От автора». */
     CATALOG,
@@ -92,6 +99,13 @@ fun PlaylistCardIcon(
             modifier = modifier
         )
 
+        PlaylistCardIconKind.GENERATED -> Icon(
+            painter = painterResource(R.drawable.ic_playlist_generated),
+            contentDescription = null,
+            tint = tint,
+            modifier = modifier
+        )
+
         PlaylistCardIconKind.USER -> Icon(
             imageVector = UserPlaylistIcon,
             contentDescription = null,
@@ -124,18 +138,27 @@ private const val MAX_ICON_DIMENSION_PX = 128
 private const val TAG = "PlaylistCardIcon"
 
 /**
- * Bitmap иконки из кеша: декодирование в фоне, результат запоминается по пути
- * файла. `null` — файла нет, он не PNG или декодирование не удалось; вызывающий
- * покажет запасную иконку.
+ * Кеш декодированных иконок в памяти процесса: предотвращает повторное
+ * декодирование PNG с диска и мелькание запасной иконки при переключении
+ * вкладок и прокрутке списков. Каждая иконка <= 128×128 (~64 КБ).
+ */
+private val CatalogIconBitmapCache = LruCache<String, ImageBitmap>(64)
+
+/**
+ * Bitmap иконки из кеша: при попадании в кеш памяти возвращается мгновенно
+ * без IO и лишней рекомпозиции; при промахе декодируется строго в фоне
+ * (`Dispatchers.IO`). `null` — файла нет, он не PNG или декодирование не удалось.
  */
 @Composable
 private fun rememberCatalogIconBitmap(file: File?): ImageBitmap? {
-    val path = file?.absolutePath
+    val path = file?.absolutePath ?: return null
+    val cached = remember(path) { CatalogIconBitmapCache.get(path) }
+    if (cached != null) return cached
     val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = path) {
-        value = if (file == null || path == null) {
-            null
-        } else {
-            withContext(Dispatchers.IO) { decodeCatalogIcon(file) }
+        value = withContext(Dispatchers.IO) {
+            decodeCatalogIcon(file)?.also { decoded ->
+                CatalogIconBitmapCache.put(path, decoded)
+            }
         }
     }
     return bitmap

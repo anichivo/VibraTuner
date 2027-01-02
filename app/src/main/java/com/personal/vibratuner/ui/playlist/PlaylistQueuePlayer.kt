@@ -1,12 +1,12 @@
 package com.personal.vibratuner.ui.playlist
 
 import android.content.ComponentName
-import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.os.IBinder
 import android.util.Log
 import com.personal.vibratuner.VibraTunerApplication
+import com.personal.vibratuner.audio.coordinator.PlaybackOrigin
 import com.personal.vibratuner.core.platform.PlatformCompat
 import com.personal.vibratuner.data.local.db.TrackEntity
 import com.personal.vibratuner.service.SoundPlaybackService
@@ -28,16 +28,23 @@ class PlaylistQueuePlayer(
     private var playbackService: SoundPlaybackService? = null
     private var bindRequested = false
 
+    private data class PendingQueue(
+        val tracks: List<TrackEntity>,
+        val startIndex: Int,
+        val origin: PlaybackOrigin
+    )
+
     /** Очередь, если сервис ещё подключается (защитный путь). */
-    private var pendingQueue: Pair<List<TrackEntity>, Int>? = null
+    private var pendingQueue: PendingQueue? = null
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            if (!bindRequested) return
             playbackService = (service as? SoundPlaybackService.LocalBinder)?.getService()
             val pending = pendingQueue
             pendingQueue = null
             if (pending != null) {
-                playbackService?.playQueue(pending.first, pending.second)
+                playbackService?.playQueue(pending.tracks, pending.startIndex, pending.origin)
             }
         }
 
@@ -47,23 +54,29 @@ class PlaylistQueuePlayer(
     }
 
     fun bind() {
-        bindRequested = true
+        if (bindRequested) return
         val intent = Intent(app, SoundPlaybackService::class.java)
-        app.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+        bindRequested = PlatformCompat.bindServiceSafely(app, intent, serviceConnection)
     }
 
     /**
      * Запуск списка: [startIndex] — индекс в [tracks] (тот же порядок).
      */
-    fun playQueue(tracks: List<TrackEntity>, startIndex: Int) {
+    fun playQueue(
+        tracks: List<TrackEntity>,
+        startIndex: Int,
+        origin: PlaybackOrigin = PlaybackOrigin.Library
+    ) {
+        bind()
+        if (!bindRequested) return
         ensureServiceStarted()
         val service = playbackService
         if (service == null) {
             // Сервис только поднимается: очередь отдадим при подключении.
-            pendingQueue = tracks to startIndex
+            pendingQueue = PendingQueue(tracks, startIndex, origin)
             return
         }
-        service.playQueue(tracks, startIndex)
+        service.playQueue(tracks, startIndex, origin)
     }
 
     fun unbind() {

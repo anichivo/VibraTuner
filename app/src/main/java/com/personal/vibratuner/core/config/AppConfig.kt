@@ -31,9 +31,14 @@ object AppConfig {
     const val GITHUB_REPOSITORY_OWNER: String = "anichivo"
     const val GITHUB_REPOSITORY_NAME: String = "VibraTuner"
 
+    /** Основная страница репозитория на GitHub (README). */
+    val GITHUB_REPOSITORY_URL: String =
+        "https://github.com/$GITHUB_REPOSITORY_OWNER/$GITHUB_REPOSITORY_NAME"
+
     /** Страница релизов для человека (открывается браузером). */
     val GITHUB_RELEASES_PAGE_URL: String =
-        "https://github.com/$GITHUB_REPOSITORY_OWNER/$GITHUB_REPOSITORY_NAME/releases/"
+        "$GITHUB_REPOSITORY_URL/releases/"
+    val YOUTUBE_PLUGIN_RELEASE_URL = GITHUB_RELEASES_PAGE_URL + "latest"
 
     /**
      * `GET /repos/{owner}/{repo}/releases/latest`: последний ОПУБЛИКОВАННЫЙ

@@ -29,6 +29,16 @@ class PreviewCoordinatorTest {
     }
 
     @Test
+    fun microsoundPreviewIsIdentifiedBySourceEvenForUserFiles() {
+        val actions = coordinator.processEvent(
+            CoordinatorEvent.PreviewPlay(sampleTrack1, isMicrosound = true)
+        )
+        assertEquals(CoordinatorAction.StartTrackPreview(sampleTrack1, isMicrosound = true), actions.single())
+        val next = coordinator.processEvent(CoordinatorEvent.PreviewPlay(sampleTrack2))
+        assertEquals(CoordinatorAction.StartTrackPreview(sampleTrack2), next.single())
+    }
+
+    @Test
     fun previewInIdle_startsPreview_andPublishesUri() {
         val actions = coordinator.processEvent(CoordinatorEvent.PreviewPlay(sampleTrack1))
 

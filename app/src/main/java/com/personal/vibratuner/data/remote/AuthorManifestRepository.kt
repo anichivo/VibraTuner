@@ -3,6 +3,11 @@ package com.personal.vibratuner.data.remote
 import android.util.Log
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -39,6 +44,14 @@ class AuthorManifestRepository(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
 
+    /** Сериализует чтение и атомарную запись файла кеша (фиксированный `.tmp`). */
+    private val cacheMutex = Mutex()
+
+    private val _cachedPlaylists = MutableStateFlow<List<AuthorManifestPlaylist>?>(null)
+
+    /** Живой снимок последнего разобранного каталога (сеть или кеш), для реактивных экранов. */
+    val cachedPlaylists: StateFlow<List<AuthorManifestPlaylist>?> = _cachedPlaylists.asStateFlow()
+
     /**
      * Stage 3: только кеш, БЕЗ сети. Нужен экрану «Звуки» для иконок копий
      * каталога при холодном старте/офлайне: адреса иконок уже сохранены в
@@ -47,10 +60,11 @@ class AuthorManifestRepository(
      * `null` — кеша нет или он повреждён; сеть при этом НИКОГДА не трогается.
      */
     suspend fun loadCached(): List<AuthorManifestPlaylist>? = withContext(ioDispatcher) {
-        val cached = readCache() ?: return@withContext null
+        val cached = cacheMutex.withLock { readCache() } ?: return@withContext null
         when (val parsed = AuthorManifestParser.parse(cached, manifestUrl)) {
             is AuthorManifestParseResult.Success -> {
                 logWarnings(parsed.warnings)
+                _cachedPlaylists.value = parsed.playlists
                 parsed.playlists
             }
 
@@ -69,9 +83,7 @@ class AuthorManifestRepository(
             return@withContext fromCacheOrFail(reason)
         }
 
-        var failureReason: String? = null
-        val fetched = fetchRaw()
-        when (fetched) {
+        val failureReason: String = when (val fetched = fetchRaw()) {
             is FetchResult.Success -> {
                 // Относительные пути `icon` разрешаются от адреса манифеста.
                 when (val parsed = AuthorManifestParser.parse(fetched.body, manifestUrl)) {
@@ -82,7 +94,8 @@ class AuthorManifestRepository(
                             "Манифест «От автора» получен из сети: плейлистов ${parsed.playlists.size}, " +
                                 "с иконками ${parsed.playlists.count { it.icon != null }}"
                         )
-                        writeCache(fetched.body)
+                        cacheMutex.withLock { writeCache(fetched.body) }
+                        _cachedPlaylists.value = parsed.playlists
                         return@withContext AuthorManifestLoadResult.Data(
                             playlists = parsed.playlists,
                             fromCache = false
@@ -91,23 +104,23 @@ class AuthorManifestRepository(
 
                     is AuthorManifestParseResult.Failure -> {
                         logWarnings(parsed.warnings)
-                        failureReason = parsed.reason
                         Log.w(TAG, "Манифест «От автора» не разобран: ${parsed.reason}")
+                        parsed.reason
                     }
                 }
             }
 
             is FetchResult.Failure -> {
-                failureReason = fetched.reason
                 Log.w(TAG, "Манифест «От автора» не получен: ${fetched.reason}")
+                fetched.reason
             }
         }
-        fromCacheOrFail(failureReason ?: "неизвестная ошибка")
+        fromCacheOrFail(failureReason)
     }
 
     /** Кеш после неудачного обновления; при отсутствии/порче — [AuthorManifestLoadResult.Failed]. */
-    private fun fromCacheOrFail(failureReason: String): AuthorManifestLoadResult {
-        val cached = readCache()
+    private suspend fun fromCacheOrFail(failureReason: String): AuthorManifestLoadResult {
+        val cached = cacheMutex.withLock { readCache() }
         if (cached == null) {
             Log.w(TAG, "Кеша манифеста нет — показываем ошибку (причина: $failureReason)")
             return AuthorManifestLoadResult.Failed(failureReason)
@@ -115,6 +128,7 @@ class AuthorManifestRepository(
         return when (val parsed = AuthorManifestParser.parse(cached, manifestUrl)) {
             is AuthorManifestParseResult.Success -> {
                 logWarnings(parsed.warnings)
+                _cachedPlaylists.value = parsed.playlists
                 Log.i(
                     TAG,
                     "Показан кеш манифеста «От автора»: плейлистов ${parsed.playlists.size}, " +

@@ -7,38 +7,36 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -54,7 +52,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -66,22 +66,24 @@ import com.personal.vibratuner.R
 import com.personal.vibratuner.data.local.alarm.AlarmCalculator
 import com.personal.vibratuner.data.local.db.AlarmEntity
 import com.personal.vibratuner.data.local.db.AlarmSoundSource
-import com.personal.vibratuner.data.local.db.PlaylistEntity
 import com.personal.vibratuner.data.local.db.PlaylistSummary
 import com.personal.vibratuner.data.local.db.TrackEntity
 import com.personal.vibratuner.theme.AppTheme
-import com.personal.vibratuner.ui.components.AppCard
-import com.personal.vibratuner.ui.components.AppOutlinedButton
-import com.personal.vibratuner.ui.components.AppPrimaryButton
+import com.personal.vibratuner.ui.components.AUDIO_DOCUMENT_MIME_TYPES
 import com.personal.vibratuner.ui.components.AppTimeValue
+import com.personal.vibratuner.ui.components.CompactLabels
+import com.personal.vibratuner.ui.components.DialogActions
+import com.personal.vibratuner.ui.components.ScheduledVolume
 import com.personal.vibratuner.ui.components.SoundPickerDialog
 import com.personal.vibratuner.ui.components.SoundPickerItem
 import com.personal.vibratuner.ui.components.SoundPreviewState
 import com.personal.vibratuner.ui.components.TimePickerSheet
+import com.personal.vibratuner.ui.components.appSwitchColors
 import com.personal.vibratuner.ui.components.formatDurationWords
 import com.personal.vibratuner.ui.components.formatTrackDuration
+import com.personal.vibratuner.ui.components.launchSafely
+import com.personal.vibratuner.ui.playlist.displayTitle
 import java.time.DayOfWeek
-import kotlin.math.roundToInt
 
 /**
  * Результат редактора будильника. Единая точка передачи данных из формы
@@ -128,7 +130,7 @@ data class CatalogPlaylistRef(
  *        (трек/плейлист), выбранные id, shuffle и громкость будильника.
  * @param initialTrackId Предвыбранный трек нового будильника (долгое нажатие в «Музыке»).
  * @param initialPlaylistId Предвыбранный плейлист (кнопка «Запланировать»).
- * @param initialSource Источник звука нового будильника (по умолчанию TRACK).
+ * @param initialSource Источник звука нового будильника (по умолчанию плейлист, кроме запуска из трека).
  * @param initialShuffle Начальное состояние «Случайного порядка».
  * @param initialCatalogPlaylist Плейлист «От автора» для источника PLAYLIST:
  *        его можно запланировать, НЕ добавляя в «Мою коллекцию» и НЕ скачивая.
@@ -138,7 +140,7 @@ data class CatalogPlaylistRef(
  * @param onImportFiles Импорт треков из файлов устройства ПРЕЖНИМ потоком
  *        (`MusicViewModel.onAddFiles`). `null` — кнопка импорта не показывается.
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AlarmEditDialog(
     initialAlarm: AlarmEntity?,
@@ -148,7 +150,11 @@ fun AlarmEditDialog(
     onSave: (AlarmEditResult) -> Unit,
     initialTrackId: Long? = initialAlarm?.trackId,
     initialPlaylistId: Long? = initialAlarm?.playlistId,
-    initialSource: AlarmSoundSource = AlarmSoundSource.fromValue(initialAlarm?.sourceType),
+    initialSource: AlarmSoundSource = when {
+        initialAlarm != null -> AlarmSoundSource.fromValue(initialAlarm.sourceType)
+        initialTrackId != null -> AlarmSoundSource.TRACK
+        else -> AlarmSoundSource.PLAYLIST
+    },
     initialShuffle: Boolean = initialAlarm?.shuffle ?: false,
     initialCatalogPlaylist: CatalogPlaylistRef? = null,
     preview: SoundPreviewState? = null,
@@ -156,7 +162,7 @@ fun AlarmEditDialog(
 ) {
     val dimens = AppTheme.dimens
     var selectedHour by rememberSaveable {
-        mutableIntStateOf(initialAlarm?.hour ?: 7)
+        mutableIntStateOf(initialAlarm?.hour ?: 12)
     }
     var selectedMinute by rememberSaveable {
         mutableIntStateOf(initialAlarm?.minute ?: 0)
@@ -211,7 +217,6 @@ fun AlarmEditDialog(
     }
     var errorText by rememberSaveable { mutableStateOf<String?>(null) }
 
-    val favoritesTitle = stringResource(R.string.playlist_favorites_name)
     val selectedTrack = remember(selectedTrackId, tracks) {
         tracks.firstOrNull { it.id == selectedTrackId }
     }
@@ -232,10 +237,9 @@ fun AlarmEditDialog(
             // Имя плейлиста каталога может быть ещё не прочитано из кеша манифеста:
             // показываем нейтральную подпись и НЕ теряем ссылку при сохранении.
             selectedCatalogName ?: stringResource(R.string.schedule_catalog_playlist_label)
+        selectedPlaylistId == -1L -> stringResource(R.string.schedule_playlist_picker_title)
         selectedPlaylist == null -> stringResource(R.string.schedule_playlist_missing)
-        selectedPlaylist.isSystem ||
-            selectedPlaylist.id == PlaylistEntity.FAVORITES_PLAYLIST_ID -> favoritesTitle
-        else -> selectedPlaylist.name
+        else -> selectedPlaylist.displayTitle()
     }
     val playlistTrackCount = if (isCatalogPlaylistSelected) {
         selectedCatalogTrackCount
@@ -248,8 +252,9 @@ fun AlarmEditDialog(
 
     // Импорт треков из файлов — ПРЕЖНИЙ поток (SAF + `MusicViewModel.onAddFiles`),
     // открывается компактной кнопкой «Добавить» в шапке общего окна выбора.
-    // После импорта новый трек появляется в списке и сразу становится выбранным.
+    // Новый трек попадает в черновик окна выбора и применяется ТОЛЬКО по «Сохранить».
     var importBaseTrackIds by remember { mutableStateOf<Set<Long>?>(null) }
+    var pendingImportedTrackKey by remember { mutableStateOf<String?>(null) }
     val importTracksLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
@@ -259,28 +264,17 @@ fun AlarmEditDialog(
             importFiles(uris)
         }
     }
-    // Список треков обновляется существующим Flow: выбираем первый добавленный.
+    // Список треков обновляется существующим Flow: переводим черновик на новый трек.
     LaunchedEffect(tracks, importBaseTrackIds) {
         val base = importBaseTrackIds ?: return@LaunchedEffect
         val added = tracks.filter { it.id !in base }.maxByOrNull { it.id }
         if (added != null) {
-            selectedTrackId = added.id
+            pendingImportedTrackKey = "track:${added.id}"
             importBaseTrackIds = null
         }
     }
 
-    val daysMap = listOf(
-        DayOfWeek.MONDAY to stringResource(R.string.day_mon),
-        DayOfWeek.TUESDAY to stringResource(R.string.day_tue),
-        DayOfWeek.WEDNESDAY to stringResource(R.string.day_wed),
-        DayOfWeek.THURSDAY to stringResource(R.string.day_thu),
-        DayOfWeek.FRIDAY to stringResource(R.string.day_fri),
-        DayOfWeek.SATURDAY to stringResource(R.string.day_sat),
-        DayOfWeek.SUNDAY to stringResource(R.string.day_sun)
-    )
-
     val scrollState = rememberScrollState()
-    val validationErrorMsg = stringResource(R.string.schedule_validation_error)
     val playlistValidationErrorMsg = stringResource(R.string.schedule_playlist_validation_error)
     val durationLabel = stringResource(R.string.schedule_duration_label)
     val durationValueText = formatDurationWords(
@@ -293,7 +287,6 @@ fun AlarmEditDialog(
     // Быстрые пресеты длительности: подписи берутся из ЕДИНСТВЕННОГО форматтера
     // («15 мин», «30 мин», «1 час», …, «24 часа»), отдельного текста для них нет.
     // Максимум 1440 минут (24 часа) уже поддерживается AlarmDuration.
-    val durationPresets = remember { listOf(15, 30, 60, 120, 240, 480, 720, 1440) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -318,137 +311,56 @@ fun AlarmEditDialog(
             ) {
                 // Время: крупное значение, нажатие открывает нижний лист с двумя
                 // колёсами «часы : минуты» (единый нижний лист, без системного диалога).
-                Text(
-                    text = stringResource(R.string.schedule_time_label),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
-
-                Spacer(modifier = Modifier.height(dimens.spacingSm))
-
-                AppTimeValue(
-                    hour = selectedHour,
-                    minute = selectedMinute,
-                    onClick = { showTimePicker = true },
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Spacer(modifier = Modifier.height(dimens.spacingMd))
-
-                // Длительность сигнала: то же поле-значение, что и у времени, —
-                // тап открывает нижний лист с колёсами часов 0..24 и минут 0..59.
-                // Справа видна иконка редактирования; выбранное значение
-                // показывается читаемой формой «1 ч 30 мин», а не числом минут.
-                Text(
-                    text = durationLabel,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
-
-                Spacer(modifier = Modifier.height(dimens.spacingSm))
-
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .defaultMinSize(minHeight = dimens.minTouchTarget)
-                        .clickable(
-                            role = Role.Button,
-                            onClick = { showDurationPicker = true }
-                        )
-                        .semantics { contentDescription = durationContentDescription },
-                    shape = RoundedCornerShape(dimens.radiusMd),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    border = BorderStroke(
-                        dimens.cardBorderWidth,
-                        MaterialTheme.colorScheme.outline
+                val time: @Composable (Modifier) -> Unit = { field ->
+                    AppTimeValue(
+                        hour = selectedHour, minute = selectedMinute,
+                        prefix = stringResource(R.string.schedule_time_label),
+                        onClick = { showTimePicker = true }, modifier = field
                     )
-                ) {
-                    Row(
-                        modifier = Modifier.padding(
-                            horizontal = dimens.spacingMd,
-                            vertical = dimens.spacingSm
-                        ),
-                        verticalAlignment = Alignment.CenterVertically
+                }
+                val duration: @Composable (Modifier) -> Unit = { field ->
+                    Surface(
+                        onClick = { showDurationPicker = true },
+                        modifier = field.semantics { contentDescription = durationContentDescription },
+                        shape = RoundedCornerShape(dimens.radiusMd),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(dimens.cardBorderWidth, MaterialTheme.colorScheme.outline)
                     ) {
-                        Text(
-                            text = durationValueText,
-                            style = MaterialTheme.typography.headlineMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Icon(
-                            imageVector = Icons.Default.Edit,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(dimens.iconSizeMd)
-                        )
+                        Column(
+                            modifier = Modifier.padding(horizontal = dimens.spacingSm, vertical = dimens.spacingSm),
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text(durationLabel, style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(durationValueText, style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                }
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    if (maxWidth >= dimens.schedulePairWidth * LocalDensity.current.fontScale.coerceAtLeast(1f)) {
+                        Row(
+                            Modifier.fillMaxWidth().height(IntrinsicSize.Max),
+                            horizontalArrangement = Arrangement.spacedBy(dimens.spacingSm)
+                        ) {
+                            time(Modifier.weight(1f).fillMaxHeight())
+                            duration(Modifier.weight(1f).fillMaxHeight())
+                        }
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(dimens.spacingSm)) {
+                            time(Modifier.fillMaxWidth())
+                            duration(Modifier.fillMaxWidth())
+                        }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(dimens.spacingXs))
-
+                Spacer(Modifier.height(dimens.spacingMd))
                 Text(
-                    text = stringResource(R.string.schedule_duration_hint),
-                    style = MaterialTheme.typography.bodySmall,
+                    text = formatDaysSummary(selectedDays),
+                    style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-
-                Spacer(modifier = Modifier.height(dimens.spacingSm))
-
-                // Быстрые пресеты: FilterChip в переносящемся FlowRow. Восемь
-                // чипов (15 мин … 24 часа) не помещаются в один ряд даже на
-                // широком экране, а горизонтальная прокрутка прятала бы часть
-                // пресетов; перенос показывает их все сразу. Отступы — из Dimens.
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(dimens.spacingSm),
-                    verticalArrangement = Arrangement.spacedBy(dimens.spacingXs)
-                ) {
-                    durationPresets.forEach { preset ->
-                        val presetSelected = durationMinutes == preset
-                        FilterChip(
-                            selected = presetSelected,
-                            onClick = {
-                                durationMinutes = preset
-                                errorText = null
-                            },
-                            label = { Text(formatDurationWords(preset)) },
-                            modifier = Modifier.height(dimens.minTouchTarget),
-                            shape = RoundedCornerShape(dimens.radiusPill),
-                            colors = FilterChipDefaults.filterChipColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                labelColor = MaterialTheme.colorScheme.onSurface,
-                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                            ),
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
-                                selected = presetSelected,
-                                borderColor = MaterialTheme.colorScheme.outline,
-                                selectedBorderColor = MaterialTheme.colorScheme.primary,
-                                borderWidth = dimens.cardBorderWidth,
-                                selectedBorderWidth = dimens.cardBorderWidth
-                            )
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(dimens.spacingMd))
-
-                // Выбор дней недели
-                Text(
-                    text = stringResource(R.string.schedule_days_label),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
-
-                Spacer(modifier = Modifier.height(dimens.spacingXs))
-
-                // Дни недели: РОВНО семь равных по весу переключателей в одном
-                // ряду. Ширину задаёт weight(1f), поэтому «Сб» и «Вс» больше
-                // не переносятся на вторую строку даже на узком телефоне.
-                // Масштаб шрифта подписи ограничен Dimens, чтобы двухбуквенные
-                // сокращения не обрезались при крупном системном шрифте.
+                Spacer(Modifier.height(dimens.spacingSm))
                 val density = LocalDensity.current
                 CompositionLocalProvider(
                     LocalDensity provides Density(
@@ -464,9 +376,9 @@ fun AlarmEditDialog(
                             dimens.weekdayToggleSpacing
                         )
                     ) {
-                        daysMap.forEach { (day, name) ->
+                        dayLabels.forEach { (day, labelRes) ->
                             WeekdayToggle(
-                                label = name,
+                                label = stringResource(labelRes),
                                 selected = day in selectedDays,
                                 onClick = {
                                     selectedDays = if (day in selectedDays) {
@@ -481,213 +393,95 @@ fun AlarmEditDialog(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(dimens.spacingXs))
+                Spacer(Modifier.height(dimens.spacingMd))
 
-                Text(
-                    text = if (selectedDays.isEmpty()) {
-                        stringResource(R.string.schedule_one_time)
-                    } else {
-                        formatDaysSummary(selectedDays)
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val scale = (maxWidth / dimens.schedulePairWidth).coerceIn(1f, dimens.actionLabelMaxFontScale)
+                    CompactLabels(scale) {
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth().heightIn(min = dimens.minTouchTarget)) {
+                            SegmentedButton(
+                                selected = source == AlarmSoundSource.TRACK,
+                                onClick = {
+                                    source = AlarmSoundSource.TRACK
+                                    errorText = null
+                                },
+                                contentPadding = PaddingValues(dimens.spacingXs),
+                                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                                label = { Text(stringResource(R.string.schedule_source_track)) }
+                            )
+                            SegmentedButton(
+                                selected = source == AlarmSoundSource.PLAYLIST,
+                                onClick = {
+                                    source = AlarmSoundSource.PLAYLIST
+                                    errorText = null
+                                },
+                                contentPadding = PaddingValues(dimens.spacingXs),
+                                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                                label = { Text(stringResource(R.string.schedule_source_playlist)) }
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(dimens.spacingSm))
+                val playlistMode = source == AlarmSoundSource.PLAYLIST
+                val missing = playlistMode && selectedPlaylistId != -1L && !isPlaylistSelected
+                Surface(
+                    onClick = {
+                        if (playlistMode) showPlaylistPicker = true else showTrackPicker = true
                     },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                Spacer(modifier = Modifier.height(dimens.spacingMd))
-
-                // Источник звука: один трек (как раньше) или локальный плейлист.
-                Text(
-                    text = stringResource(R.string.schedule_source_label),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
-
-                Spacer(modifier = Modifier.height(dimens.spacingSm))
-
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    SegmentedButton(
-                        selected = source == AlarmSoundSource.TRACK,
-                        onClick = {
-                            source = AlarmSoundSource.TRACK
-                            errorText = null
-                        },
-                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                        label = { Text(stringResource(R.string.schedule_source_track)) }
-                    )
-                    SegmentedButton(
-                        selected = source == AlarmSoundSource.PLAYLIST,
-                        onClick = {
-                            source = AlarmSoundSource.PLAYLIST
-                            errorText = null
-                        },
-                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                        label = { Text(stringResource(R.string.schedule_source_playlist)) }
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(dimens.spacingMd))
-
-                if (source == AlarmSoundSource.TRACK) {
-                    // Мелодия: выбранный трек или вся библиотека
-                    Text(
-                        text = stringResource(R.string.schedule_melody_label),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-
-                    Spacer(modifier = Modifier.height(dimens.spacingSm))
-
-                    AppCard(
-                        backgroundColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = melodyTitle,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (melodyDuration != null) {
-                                    Text(
-                                        text = melodyDuration,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.width(dimens.spacingSm))
-
-                            AppOutlinedButton(
-                                text = stringResource(R.string.schedule_change_track),
-                                onClick = { showTrackPicker = true }
-                            )
-                        }
-                    }
-                } else {
-                    // Плейлист: только локальные (включая «Любимое»), пустые недоступны.
-                    Text(
-                        text = stringResource(R.string.schedule_playlist_label),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-
-                    Spacer(modifier = Modifier.height(dimens.spacingSm))
-
-                    AppCard(
-                        backgroundColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = playlistDisplayName,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = if (isPlaylistSelected) {
-                                        MaterialTheme.colorScheme.onSurface
-                                    } else {
-                                        MaterialTheme.colorScheme.error
-                                    },
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (isPlaylistSelected && playlistTrackCount > 0) {
-                                    Text(
-                                        text = pluralStringResource(
-                                            R.plurals.playlist_track_count,
-                                            playlistTrackCount,
-                                            playlistTrackCount
-                                        ),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.width(dimens.spacingSm))
-
-                            AppOutlinedButton(
-                                text = stringResource(R.string.schedule_change_track),
-                                onClick = { showPlaylistPicker = true }
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.height(dimens.spacingMd))
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = stringResource(R.string.schedule_playlist_shuffle),
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = stringResource(R.string.schedule_playlist_shuffle_desc),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-
-                            Switch(
-                                checked = playlistShuffle,
-                                onCheckedChange = { playlistShuffle = it },
-                                enabled = isPlaylistSelected,
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
-                                    checkedTrackColor = MaterialTheme.colorScheme.primary,
-                                    uncheckedThumbColor = MaterialTheme.colorScheme.outline,
-                                    uncheckedTrackColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                                )
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(dimens.spacingMd))
-
-                // Громкость сеанса: усиление применяется к сигналу (0..1)
-                Text(
-                    text = stringResource(
-                        R.string.schedule_alarm_gain_label,
-                        (alarmGain * 100).roundToInt()
-                    ),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
-
-                Spacer(modifier = Modifier.height(dimens.spacingXs))
-
-                Text(
-                    text = stringResource(R.string.schedule_alarm_gain_desc),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                Slider(
-                    value = alarmGain,
-                    onValueChange = { alarmGain = it },
-                    valueRange = 0f..1f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = MaterialTheme.colorScheme.primary,
-                        activeTrackColor = MaterialTheme.colorScheme.primary,
-                        inactiveTrackColor = MaterialTheme.colorScheme.outline
-                    ),
+                    shape = RoundedCornerShape(dimens.radiusMd),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
                     modifier = Modifier.fillMaxWidth()
-                )
+                ) {
+                    Row(
+                        Modifier.heightIn(min = dimens.minTouchTarget)
+                            .padding(horizontal = dimens.spacingMd, vertical = dimens.spacingSm),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(dimens.spacingSm)
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                if (playlistMode) playlistDisplayName else melodyTitle,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = when {
+                                    missing -> MaterialTheme.colorScheme.error
+                                    playlistMode && !isPlaylistSelected -> MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.onSurface
+                                },
+                                maxLines = 2, overflow = TextOverflow.Ellipsis
+                            )
+                            val detail = when {
+                                !playlistMode -> melodyDuration
+                                playlistTrackCount > 0 -> pluralStringResource(
+                                    R.plurals.playlist_track_count, playlistTrackCount, playlistTrackCount
+                                )
+                                else -> null
+                            }
+                            if (detail != null) {
+                                Text(detail, style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        Icon(Icons.Default.Edit, null, Modifier.size(dimens.iconSizeSm),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                if (playlistMode && playlistReady) {
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = dimens.minTouchTarget)
+                            .toggleable(playlistShuffle, role = Role.Switch) { playlistShuffle = it },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            stringResource(R.string.schedule_playlist_shuffle),
+                            Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Switch(checked = playlistShuffle, onCheckedChange = null, colors = appSwitchColors())
+                    }
+                }
+                Spacer(Modifier.height(dimens.spacingMd))
+                ScheduledVolume(value = alarmGain, onValueChange = { alarmGain = it })
 
                 errorText?.let { err ->
                     Spacer(modifier = Modifier.height(dimens.spacingSm))
@@ -700,54 +494,44 @@ fun AlarmEditDialog(
             }
         },
         confirmButton = {
-            AppPrimaryButton(
-                text = stringResource(R.string.schedule_save),
-                onClick = {
-                    when {
-                        !AlarmDuration.isValidMinutes(durationMinutes) -> {
-                            errorText = validationErrorMsg
-                        }
-                        source == AlarmSoundSource.PLAYLIST && !playlistReady -> {
-                            errorText = playlistValidationErrorMsg
-                        }
-                        else -> {
-                            errorText = null
-                            onSave(
-                                AlarmEditResult(
-                                    hour = selectedHour,
-                                    minute = selectedMinute,
-                                    durationMinutes = durationMinutes,
-                                    days = selectedDays,
-                                    source = source,
-                                    trackId = selectedTrackId.takeIf { it > 0L },
-                                    playlistId = if (
-                                        source == AlarmSoundSource.PLAYLIST &&
-                                        !isCatalogPlaylistSelected
-                                    ) {
-                                        selectedPlaylistId.takeIf { it > 0L }
-                                    } else {
-                                        null
-                                    },
-                                    shuffle = source == AlarmSoundSource.PLAYLIST && playlistShuffle,
-                                    gain = alarmGain.coerceIn(0f, 1f),
-                                    // Плейлист каталога сохраняется стабильным id:
-                                    // добавлять его в библиотеку не нужно.
-                                    catalogPlaylistId = if (source == AlarmSoundSource.PLAYLIST) {
-                                        selectedCatalogId
-                                    } else {
-                                        null
-                                    }
-                                )
+            DialogActions(
+                cancelLabel = stringResource(R.string.schedule_cancel),
+                confirmLabel = stringResource(R.string.schedule_save),
+                onDismiss = onDismiss,
+                onConfirm = {
+                    if (source == AlarmSoundSource.PLAYLIST && !playlistReady) {
+                        errorText = playlistValidationErrorMsg
+                    } else {
+                        errorText = null
+                        onSave(
+                            AlarmEditResult(
+                                hour = selectedHour,
+                                minute = selectedMinute,
+                                durationMinutes = AlarmDuration.clampStoredMinutes(durationMinutes),
+                                days = selectedDays,
+                                source = source,
+                                trackId = selectedTrackId.takeIf { source == AlarmSoundSource.TRACK && it > 0L },
+                                playlistId = if (
+                                    source == AlarmSoundSource.PLAYLIST &&
+                                    !isCatalogPlaylistSelected
+                                ) {
+                                    selectedPlaylistId.takeIf { it > 0L }
+                                } else {
+                                    null
+                                },
+                                shuffle = source == AlarmSoundSource.PLAYLIST && playlistShuffle,
+                                gain = alarmGain.coerceIn(0f, 1f),
+                                // Плейлист каталога сохраняется стабильным id:
+                                // добавлять его в библиотеку не нужно.
+                                catalogPlaylistId = if (source == AlarmSoundSource.PLAYLIST) {
+                                    selectedCatalogId
+                                } else {
+                                    null
+                                }
                             )
-                        }
+                        )
                     }
                 }
-            )
-        },
-        dismissButton = {
-            AppOutlinedButton(
-                text = stringResource(R.string.schedule_cancel),
-                onClick = onDismiss
             )
         }
     )
@@ -772,6 +556,7 @@ fun AlarmEditDialog(
     if (showDurationPicker) {
         AlarmDurationPickerSheet(
             initialMinutes = durationMinutes,
+            showPresets = true,
             onDismiss = { showDurationPicker = false },
             onConfirm = { minutes ->
                 // Значение сохраняется в минутах — модель данных не меняется.
@@ -797,18 +582,26 @@ fun AlarmEditDialog(
             } else {
                 "track:$selectedTrackId"
             },
+            importedKey = pendingImportedTrackKey,
             emptyText = stringResource(R.string.schedule_track_picker_empty),
-            onDismiss = { showTrackPicker = false },
+            onDismiss = {
+                importBaseTrackIds = null
+                pendingImportedTrackKey = null
+                showTrackPicker = false
+            },
             onConfirm = { item ->
                 // null — «Вся библиотека»: прежний маркер -1L.
                 selectedTrackId = item.id ?: -1L
+                importBaseTrackIds = null
+                pendingImportedTrackKey = null
                 showTrackPicker = false
             },
             onImport = if (onImportFiles != null) {
                 {
                     // Те же типы файлов, что у кнопки «+ Добавить» в «Моей коллекции».
-                    importTracksLauncher.launch(
-                        arrayOf("audio/*", "application/ogg", "application/x-flac")
+                    importTracksLauncher.launchSafely(
+                        AUDIO_DOCUMENT_MIME_TYPES,
+                        "AlarmEditDialog"
                     )
                 }
             } else {
@@ -823,10 +616,7 @@ fun AlarmEditDialog(
         // предпросмотра, а пустой плейлист выбрать нельзя.
         SoundPickerDialog(
             title = stringResource(R.string.schedule_playlist_picker_title),
-            items = playlistPickerItems(
-                playlists = playlists,
-                favoritesTitle = favoritesTitle
-            ),
+            items = playlistPickerItems(playlists),
             selectedKey = "playlist:$selectedPlaylistId",
             emptyText = stringResource(R.string.schedule_playlist_picker_empty),
             onDismiss = { showPlaylistPicker = false },
@@ -873,14 +663,11 @@ private fun trackPickerItems(
 /** Элементы окна выбора локального плейлиста (включая «Любимое»). */
 @Composable
 private fun playlistPickerItems(
-    playlists: List<PlaylistSummary>,
-    favoritesTitle: String
+    playlists: List<PlaylistSummary>
 ): List<SoundPickerItem> = playlists.map { playlist ->
-    val isFavorites = playlist.isSystem ||
-        playlist.id == PlaylistEntity.FAVORITES_PLAYLIST_ID
     SoundPickerItem(
         key = "playlist:${playlist.id}",
-        title = if (isFavorites) favoritesTitle else playlist.name,
+        title = playlist.displayTitle(),
         subtitle = pluralStringResource(
             R.plurals.playlist_track_count,
             playlist.trackCount,
@@ -950,26 +737,28 @@ private fun WeekdayToggle(
     }
 }
 
+// Порядок показа одинаков для редактора и подписи сеанса.
+private val dayLabels = mapOf(
+    DayOfWeek.MONDAY to R.string.day_mon,
+    DayOfWeek.TUESDAY to R.string.day_tue,
+    DayOfWeek.WEDNESDAY to R.string.day_wed,
+    DayOfWeek.THURSDAY to R.string.day_thu,
+    DayOfWeek.FRIDAY to R.string.day_fri,
+    DayOfWeek.SATURDAY to R.string.day_sat,
+    DayOfWeek.SUNDAY to R.string.day_sun
+)
+private val weekdays = java.util.EnumSet.range(DayOfWeek.MONDAY, DayOfWeek.FRIDAY)
+private val weekend = setOf(DayOfWeek.SATURDAY, DayOfWeek.SUNDAY)
+
 @Composable
 fun formatDaysSummary(days: Set<DayOfWeek>): String {
     if (days.isEmpty()) return stringResource(R.string.schedule_one_time)
-    if (days.size == 7) return stringResource(R.string.schedule_everyday)
-
-    val weekdays = setOf(DayOfWeek.MONDAY, DayOfWeek.TUESDAY, DayOfWeek.WEDNESDAY, DayOfWeek.THURSDAY, DayOfWeek.FRIDAY)
+    if (days.size == dayLabels.size) return stringResource(R.string.schedule_everyday)
     if (days == weekdays) return stringResource(R.string.schedule_weekdays)
-
-    val weekend = setOf(DayOfWeek.SATURDAY, DayOfWeek.SUNDAY)
     if (days == weekend) return stringResource(R.string.schedule_weekends)
 
-    val map = mapOf(
-        DayOfWeek.MONDAY to stringResource(R.string.day_mon),
-        DayOfWeek.TUESDAY to stringResource(R.string.day_tue),
-        DayOfWeek.WEDNESDAY to stringResource(R.string.day_wed),
-        DayOfWeek.THURSDAY to stringResource(R.string.day_thu),
-        DayOfWeek.FRIDAY to stringResource(R.string.day_fri),
-        DayOfWeek.SATURDAY to stringResource(R.string.day_sat),
-        DayOfWeek.SUNDAY to stringResource(R.string.day_sun)
-    )
-
-    return days.sorted().mapNotNull { map[it] }.joinToString(", ")
+    val resources = LocalResources.current
+    return dayLabels.entries
+        .filter { it.key in days }
+        .joinToString(", ") { resources.getString(it.value) }
 }

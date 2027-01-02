@@ -15,6 +15,18 @@ build/
 *.log
 *.dll
 
+# ---- Локальные данные и диагностика Android ----
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.preferences_pb
+*.logcat
+logcat*.txt
+bugreport*.txt
+
 # ---- Готовые артефакты (не публикуются) ----
 *.apk
 *.aab
@@ -36,6 +48,8 @@ release-out/
 !.env.example
 secrets.properties
 keystore.properties
+key.properties
+signing.properties
 google-services.json
 
 # ---- Инструменты AI-агентов и черновики (не публикуются) ----

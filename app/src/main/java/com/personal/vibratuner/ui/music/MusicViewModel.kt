@@ -2,16 +2,22 @@ package com.personal.vibratuner.ui.music
 
 import android.app.Application
 import android.content.ComponentName
-import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.net.Uri
 import android.os.IBinder
 import android.util.Log
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.personal.vibratuner.VibraTunerApplication
+import com.personal.vibratuner.data.youtube.PluginStatus
+import com.personal.vibratuner.audio.SleepTimer
+import com.personal.vibratuner.audio.generator.GeneratorSettings
+import com.personal.vibratuner.audio.generator.LIVE_GENERATOR_URI
+import com.personal.vibratuner.data.local.generated.GeneratedTrack
 import com.personal.vibratuner.audio.coordinator.PlaybackMode
+import com.personal.vibratuner.audio.coordinator.PlaybackOrigin
 import com.personal.vibratuner.core.platform.PlatformCompat
 import com.personal.vibratuner.data.local.db.TrackEntity
 import com.personal.vibratuner.data.local.db.PlaylistTrackInput
@@ -20,20 +26,37 @@ import com.personal.vibratuner.data.local.saf.TrackImportInserter
 import com.personal.vibratuner.service.SoundPlaybackService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlin.math.roundToLong
 
+@Immutable
+data class ActiveTrackPlayback(
+    val uri: String? = null,
+    val isPlaying: Boolean = false
+)
+
+@Immutable
 data class MusicUiState(
     val tracks: List<TrackEntity> = emptyList(),
+    val tracksLoaded: Boolean = false,
     val currentTrack: TrackEntity? = null,
     val isPlaying: Boolean = false,
+    val alarmMusicActive: Boolean = false,
+    val sleepTimer: SleepTimer? = null,
+    /** Источник текущего воспроизведения (для перехода из мини-плеера). */
+    val playbackOrigin: PlaybackOrigin = PlaybackOrigin.Library,
     /** Режим порядка воспроизведения из координатора: OFF / SHUFFLE / REPEAT_ONE. */
     val playbackMode: PlaybackMode = PlaybackMode.OFF,
     /** Нормализованные URI треков в «Избранном»: дешёвая проверка для ♥. */
@@ -52,12 +75,37 @@ data class MusicUiState(
  * the one-second progress ticker recomposes only the slider and its time labels.
  * pendingSeekFraction is used only while the duration is not known yet.
  */
+@Immutable
 data class PlaybackProgressUiState(
-    val trackId: Long? = null,
+    val trackUri: String? = null,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val pendingSeekFraction: Float? = null
+) {
+    /** При переключении трека прогресс сервиса может ещё относиться к предыдущему URI. */
+    fun durationFor(uri: String, fallbackMs: Long): Long =
+        if (trackUri == uri && durationMs > 0L) durationMs else fallbackMs.coerceAtLeast(0L)
+}
+
+/**
+ * Одноразовый запрос «открыть источник играющего трека и прокрутить к нему».
+ * Хранится в StateFlow до тех пор, пока целевой экран не загрузит список и не
+ * обработает прокрутку — поэтому запрос не теряется при навигации и асинхронной
+ * загрузке плейлиста.
+ */
+data class ActiveTrackFocusRequest(
+    val requestId: Long,
+    val origin: PlaybackOrigin,
+    val trackUri: String
 )
+
+internal fun resolveFocusOrigin(
+    currentTrack: TrackEntity?,
+    playbackOrigin: PlaybackOrigin
+): PlaybackOrigin? {
+    val track = currentTrack ?: return null
+    return if (track.uri == LIVE_GENERATOR_URI) PlaybackOrigin.Generator else playbackOrigin
+}
 
 /**
  * Результат добавления файлов: сколько записей вставлено и сколько пропущено
@@ -72,28 +120,97 @@ data class ImportResult(
 class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as VibraTunerApplication
+    internal val youtube get() = app.youtube
+    internal val youtubePlugin get() = app.youtubePlugin.state
+    val youtubeEnabled: StateFlow<Boolean?> = combine(
+        app.preferencesDataStore.youtubePluginEnabledFlow,
+        app.youtubePlugin.state
+    ) { enabled, status -> enabled && status == PluginStatus.AVAILABLE }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
     private val trackDao = app.database.trackDao()
     private val playlists = app.playlistRepository
     private val preferences = app.preferencesDataStore
 
+    val generatorSettings = app.generatorSettings.asStateFlow()
+    val generatorSaving = app.generatedTracks.saving
+    val generatorSaveResult = app.generatedTracks.result
+    private val _editingGeneratedTrackId = MutableStateFlow<Long?>(null)
+    val editingGeneratedTrackId = _editingGeneratedTrackId.asStateFlow()
+    private val _openGenerator = MutableStateFlow(false)
+    val openGenerator = _openGenerator.asStateFlow()
+
+    fun changeGenerator(settings: GeneratorSettings) {
+        app.generatorSettings.value = settings
+    }
+
+    fun editGeneratedTrack(uri: String) {
+        val settings = GeneratedTrack.settings(uri) ?: return
+        _editingGeneratedTrackId.value = _uiState.value.tracks.firstOrNull { it.uri == uri }?.id
+        changeGenerator(settings)
+        _openGenerator.value = true
+    }
+
+    fun selectGeneratedTrack(track: TrackEntity) {
+        val settings = GeneratedTrack.settings(track.uri) ?: return
+        _editingGeneratedTrackId.value = track.id
+        changeGenerator(settings)
+    }
+
+    fun clearEditingGeneratedTrack() {
+        _editingGeneratedTrackId.value = null
+    }
+
+    fun generatorOpened() { _openGenerator.value = false }
+
+    fun toggleGenerator() {
+        val state = uiState.value
+        when {
+            state.currentTrack?.uri != LIVE_GENERATOR_URI ->
+                ensureServiceStarted(SoundPlaybackService.ACTION_PLAY_GENERATOR)
+            state.isPlaying -> playbackService?.stopGenerator()
+            else -> onPlayPauseClick()
+        }
+    }
+
+    fun saveGeneratedTrack(settings: GeneratorSettings, title: String) {
+        app.generatedTracks.save(settings, title)
+    }
+
+    fun updateGeneratedTrack(track: TrackEntity, settings: GeneratorSettings, title: String) {
+        app.generatedTracks.update(track, settings, title)
+    }
+
+    fun consumeGeneratorResult() = app.generatedTracks.consumeResult()
+
     /** Единая точка вставки импортированных треков (см. [TrackImportInserter]). */
-    private val trackInserter = TrackImportInserter(trackDao)
+    private val trackInserter = app.trackInserter
 
     private val _uiState = MutableStateFlow(MusicUiState())
     val uiState: StateFlow<MusicUiState> = _uiState.asStateFlow()
+
+    /** Узкий срез активного трека: экраны плейлистов не перерисовываются от таймера сна, ♥ и фильтров. */
+    val activeTrackPlayback: Flow<ActiveTrackPlayback> = _uiState
+        .map { ActiveTrackPlayback(uri = it.currentTrack?.uri, isPlaying = it.isPlaying) }
+        .distinctUntilChanged()
+
+    // Сортировка зависит только от библиотеки, а не от настроек и состояния плеера.
+    val generatedTracks = trackDao.getAllTracksFlow()
+        .map(::generatedTracksNewestFirst)
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
     private val _playbackProgress = MutableStateFlow(PlaybackProgressUiState())
     val playbackProgress: StateFlow<PlaybackProgressUiState> = _playbackProgress.asStateFlow()
 
     /**
-     * Одноразовое событие «прокрутить открытый список к играющему треку»:
-     * его отправляет тело мини-плеера, а наблюдает тот список, который сейчас
-     * на экране. Без replay и без состояния: если списка нет («Микрозвуки»,
-     * «Расписание», «Настройки») или трека нет в списке, событие просто
-     * пропадает — без навигации и без сообщений.
+     * Запрос «перейти туда, откуда играет текущий трек, и сфокусироваться на нём».
+     * Потребляется целевым экраном (библиотека, плейлист, каталог или генератор)
+     * после открытия и готовности списка.
      */
-    private val _scrollToActiveTrack = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
-    val scrollToActiveTrack: SharedFlow<Unit> = _scrollToActiveTrack.asSharedFlow()
+    private val _focusActiveTrack = MutableStateFlow<ActiveTrackFocusRequest?>(null)
+    val focusActiveTrack: StateFlow<ActiveTrackFocusRequest?> = _focusActiveTrack.asStateFlow()
+    private var focusRequestCounter = 0L
 
     /**
      * URI трека, который сейчас предпроигрывается из окна выбора мелодии
@@ -138,27 +255,40 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     val termsAccepted: StateFlow<Boolean?> = _termsAccepted.asStateFlow()
 
     private var playbackService: SoundPlaybackService? = null
-    private var isServiceBound = false
+    private var bindRequested = false
 
     private val serviceConnection = object : ServiceConnection {
+        private val subscriptions = mutableListOf<Job>()
+
+        private fun cancelSubscriptions() {
+            subscriptions.forEach { it.cancel() }
+            subscriptions.clear()
+        }
+
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            if (!bindRequested) return
+            cancelSubscriptions()
             val binder = service as? SoundPlaybackService.LocalBinder
             playbackService = binder?.getService()
-            isServiceBound = true
 
             // Подписка на состояние сервиса
-            viewModelScope.launch {
-                playbackService?.serviceState?.collectLatest { serviceState ->
-                    val newTrackId = serviceState.currentTrack?.id
-                    val trackChanged = _uiState.value.currentTrack?.id != newTrackId
-                    _uiState.value = _uiState.value.copy(
-                        currentTrack = serviceState.currentTrack,
-                        isPlaying = serviceState.isPlaying
-                    )
+            subscriptions += viewModelScope.launch {
+                playbackService?.serviceState?.collect { serviceState ->
+                    val newTrackUri = serviceState.currentTrack?.uri
+                    val trackChanged = _uiState.value.currentTrack?.uri != newTrackUri
+                    _uiState.update {
+                        it.copy(
+                            currentTrack = serviceState.currentTrack,
+                            isPlaying = serviceState.isPlaying,
+                            alarmMusicActive = serviceState.alarmMusicActive,
+                            sleepTimer = serviceState.sleepTimer,
+                            playbackOrigin = serviceState.playbackOrigin
+                        )
+                    }
                     if (trackChanged) {
                         // Never leave the previous track's position on the new track.
                         _playbackProgress.value = PlaybackProgressUiState(
-                            trackId = newTrackId,
+                            trackUri = newTrackUri,
                             durationMs = serviceState.currentTrack?.durationMs
                                 ?.takeIf { it > 0L } ?: 0L
                         )
@@ -168,92 +298,94 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             // Режим порядка живёт в координаторе: UI только наблюдает за ним.
-            viewModelScope.launch {
-                playbackService?.playbackMode?.collectLatest { mode ->
-                    _uiState.value = _uiState.value.copy(playbackMode = mode)
+            subscriptions += viewModelScope.launch {
+                playbackService?.playbackMode?.collect { mode ->
+                    _uiState.update { it.copy(playbackMode = mode) }
                 }
             }
 
             // Предпрослушивание из окна выбора мелодии: состояние — из координатора.
-            viewModelScope.launch {
-                playbackService?.previewTrackUri?.collectLatest { uri ->
+            subscriptions += viewModelScope.launch {
+                playbackService?.previewTrackUri?.collect { uri ->
                     _previewTrackUri.value = uri
                 }
             }
-            viewModelScope.launch {
-                playbackService?.previewAvailable?.collectLatest { available ->
+            subscriptions += viewModelScope.launch {
+                playbackService?.previewAvailable?.collect { available ->
                     _previewAvailable.value = available
                 }
             }
 
             // Part 3: сбой соединения при воспроизведении сетевого потока —
             // версия события из того же сервиса, второго источника нет.
-            viewModelScope.launch {
-                playbackService?.connectionErrorVersion?.collectLatest { version ->
+            subscriptions += viewModelScope.launch {
+                playbackService?.connectionErrorVersion?.collect { version ->
                     _connectionErrorVersion.value = version
                 }
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            cancelSubscriptions()
             playbackService = null
-            isServiceBound = false
             _previewTrackUri.value = null
             _previewAvailable.value = true
             _playbackProgress.value = PlaybackProgressUiState()
-            _uiState.value = _uiState.value.copy(playbackMode = PlaybackMode.OFF)
+            _uiState.update {
+                it.copy(
+                    currentTrack = null, isPlaying = false, playbackMode = PlaybackMode.OFF,
+                    sleepTimer = null, alarmMusicActive = false,
+                    playbackOrigin = PlaybackOrigin.Library
+                )
+            }
         }
     }
 
     init {
         // Подписка на треки из Room
         viewModelScope.launch {
-            trackDao.getAllTracksFlow().collectLatest { trackList ->
-                _uiState.value = _uiState.value.copy(tracks = trackList)
+            trackDao.getAllTracksFlow().collect { trackList ->
+                _uiState.update { it.copy(tracks = trackList, tracksLoaded = true) }
             }
         }
 
         // ♥ в списке: набор избранных URI обновляется после каждого переключения
         viewModelScope.launch {
-            playlists.favoriteUris().collectLatest { favoriteUris ->
-                _uiState.value = _uiState.value.copy(favoriteUris = favoriteUris)
+            playlists.favoriteUris().collect { favoriteUris ->
+                _uiState.update { it.copy(favoriteUris = favoriteUris) }
             }
         }
 
-        // Подсказка про долгое нажатие видна, пока будильник так ещё не создавали
+        // Флаги подсказок и первого запуска объединены в один поток, чтобы
+        // холодный старт обновлял UI атомарно без каскадных рекомпозиций.
         viewModelScope.launch {
-            preferences.alarmLongPressHintShownFlow.collectLatest { shown ->
-                _uiState.value = _uiState.value.copy(showLongPressHint = !shown)
+            combine(
+                preferences.alarmLongPressHintShownFlow,
+                preferences.notificationPermissionPromptShownFlow,
+                preferences.downloadedFilterHintShownFlow
+            ) { longPressShown, notifPromptShown, downloadedHintShown ->
+                Triple(longPressShown, notifPromptShown, downloadedHintShown)
+            }.distinctUntilChanged().collect { (longPressShown, notifPromptShown, downloadedHintShown) ->
+                _uiState.update {
+                    it.copy(
+                        showLongPressHint = !longPressShown,
+                        notificationPermissionPromptShown = notifPromptShown,
+                        downloadedFilterHintShown = downloadedHintShown
+                    )
+                }
             }
         }
 
-        // Запрос POST_NOTIFICATIONS показывается только один раз
+        // Приветственный диалог и принятие правил первого запуска
         viewModelScope.launch {
-            preferences.notificationPermissionPromptShownFlow.collectLatest { shown ->
-                _uiState.value = _uiState.value.copy(
-                    notificationPermissionPromptShown = shown
-                )
-            }
-        }
-
-        // Stage 3: подсказка в фильтре «Скачанные» показывается только один раз
-        viewModelScope.launch {
-            preferences.downloadedFilterHintShownFlow.collectLatest { shown ->
-                _uiState.value = _uiState.value.copy(downloadedFilterHintShown = shown)
-            }
-        }
-
-        // Приветственный диалог первого запуска показывается один раз
-        viewModelScope.launch {
-            preferences.welcomeShownFlow.collectLatest { shown ->
-                _welcomeShown.value = shown
-            }
-        }
-
-        // Правила первого запуска показываются после приветствия, пока не приняты
-        viewModelScope.launch {
-            preferences.termsAcceptedFlow.collectLatest { accepted ->
-                _termsAccepted.value = accepted
+            combine(
+                preferences.welcomeShownFlow,
+                preferences.termsAcceptedFlow
+            ) { welcomeShown, termsAccepted ->
+                welcomeShown to termsAccepted
+            }.distinctUntilChanged().collect { (welcomeShown, termsAccepted) ->
+                _welcomeShown.value = welcomeShown
+                _termsAccepted.value = termsAccepted
             }
         }
 
@@ -262,17 +394,26 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun bindPlaybackService() {
         val intent = Intent(app, SoundPlaybackService::class.java)
-        app.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+        // Даже если экран закрыт до onServiceConnected, регистрацию нужно снять.
+        bindRequested = PlatformCompat.bindServiceSafely(app, intent, serviceConnection)
     }
 
     private fun ensureServiceStarted(action: String, trackId: Long = -1L) {
+        if (!bindRequested) bindPlaybackService()
         val intent = SoundPlaybackService.startServiceIntent(app, action, trackId)
         PlatformCompat.startForegroundServiceSafely(app, intent)
     }
 
-    fun onTrackClick(track: TrackEntity) {
-        ensureServiceStarted(SoundPlaybackService.ACTION_PLAY, track.id)
-        playbackService?.playTrack(track)
+    private fun onTrackClick(track: TrackEntity) {
+        val service = playbackService
+        if (service == null) {
+            ensureServiceStarted(SoundPlaybackService.ACTION_PLAY, track.id)
+        } else {
+            // Как и у плейлиста, команда только поднимает foreground.
+            // Сам трек передаём один раз, через уже подключённый сервис.
+            ensureServiceStarted(SoundPlaybackService.ACTION_PLAY_QUEUE)
+            service.playTrack(track)
+        }
     }
 
     /**
@@ -290,27 +431,58 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Тап по телу мини-плеера: показать играющий трек в открытом списке. */
+    /** Тап по названию в мини-плеере: открыть источник трека и сфокусироваться на нём. */
     fun onMiniPlayerBodyClick() {
-        _scrollToActiveTrack.tryEmit(Unit)
+        val state = _uiState.value
+        val track = state.currentTrack ?: return
+        val origin = resolveFocusOrigin(track, state.playbackOrigin) ?: return
+        _focusActiveTrack.value = ActiveTrackFocusRequest(
+            requestId = ++focusRequestCounter,
+            origin = origin,
+            trackUri = track.uri
+        )
+    }
+
+    fun consumeFocusActiveTrack(requestId: Long) {
+        if (_focusActiveTrack.value?.requestId == requestId) {
+            _focusActiveTrack.value = null
+        }
+    }
+
+    fun clearFocusActiveTrack() {
+        _focusActiveTrack.value = null
     }
 
     fun onPlayPauseClick() {
+        val service = playbackService
         if (_uiState.value.isPlaying) {
-            playbackService?.pause() ?: ensureServiceStarted(SoundPlaybackService.ACTION_PAUSE)
+            service?.pause() ?: ensureServiceStarted(SoundPlaybackService.ACTION_PAUSE)
         } else {
             val current = _uiState.value.currentTrack
             if (current != null) {
-                playbackService?.resume() ?: ensureServiceStarted(SoundPlaybackService.ACTION_PLAY, current.id)
+                if (service != null) {
+                    // Переводим привязанный сервис в started-foreground, чтобы закрытие
+                    // MainActivity не уничтожило воспроизведение после восстановления сессии.
+                    ensureServiceStarted(SoundPlaybackService.ACTION_PLAY_QUEUE)
+                    service.resume()
+                } else {
+                    ensureServiceStarted(SoundPlaybackService.ACTION_PLAY, current.id)
+                }
             } else if (_uiState.value.tracks.isNotEmpty()) {
                 val first = _uiState.value.tracks.first()
-                playbackService?.playTrack(first) ?: ensureServiceStarted(SoundPlaybackService.ACTION_PLAY, first.id)
+                onTrackClick(first)
             }
         }
     }
 
     fun onNextClick() {
-        playbackService?.next() ?: ensureServiceStarted(SoundPlaybackService.ACTION_NEXT)
+        val service = playbackService
+        if (service != null) {
+            ensureServiceStarted(SoundPlaybackService.ACTION_PLAY_QUEUE)
+            service.next()
+        } else {
+            ensureServiceStarted(SoundPlaybackService.ACTION_NEXT)
+        }
     }
 
     /**
@@ -320,14 +492,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
      * привязка живёт с Activity), пишем в лог и ничего не ломаем: окно остаётся
      * без звука, второй путь воспроизведения не создаётся.
      */
-    fun onPreviewToggle(uri: String, title: String) {
+    fun onPreviewToggle(uri: String, title: String, isMicrosound: Boolean) {
         val service = playbackService
         if (service == null) {
             Log.i(TAG, "Предпрослушивание недоступно: сервис ещё не подключён")
             return
         }
         if (uri.isBlank()) return
-        service.togglePreview(TrackEntity(uri = uri, title = title))
+        service.togglePreview(TrackEntity(uri = uri, title = title), isMicrosound)
     }
 
     /** Остановить предпрослушивание (закрытие окна выбора, выбор трека, уход в фон). */
@@ -340,7 +512,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
      * координатор, UI только отправляет команду.
      */
     fun onPreviousClick() {
-        playbackService?.previous() ?: ensureServiceStarted(SoundPlaybackService.ACTION_PREVIOUS)
+        val service = playbackService
+        if (service != null) {
+            ensureServiceStarted(SoundPlaybackService.ACTION_PLAY_QUEUE)
+            service.previous()
+        } else {
+            ensureServiceStarted(SoundPlaybackService.ACTION_PREVIOUS)
+        }
+    }
+
+    fun onSleepTimerChanged(minutes: Int?) {
+        playbackService?.setSleepTimer(minutes)
     }
 
     /** Одна кнопка режима: OFF -> SHUFFLE -> REPEAT_ONE -> OFF (состояние у координатора). */
@@ -359,7 +541,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         if (_previewTrackUri.value != null) return
         val track = _uiState.value.currentTrack
         if (track == null) {
-            if (_playbackProgress.value.trackId != null) {
+            if (_playbackProgress.value.trackUri != null) {
                 _playbackProgress.value = PlaybackProgressUiState()
             }
             return
@@ -367,7 +549,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
         val snapshot = playbackService?.getPlaybackPosition() ?: return
         val currentProgress = _playbackProgress.value
-        val sameTrack = currentProgress.trackId == track.id
+        val sameTrack = currentProgress.trackUri == track.uri
         val duration = snapshot.durationMs.takeIf { it > 0L }
             ?: track.durationMs.takeIf { it > 0L }
             ?: currentProgress.durationMs.takeIf { sameTrack && it > 0L }
@@ -395,7 +577,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 .coerceIn(0L, duration)
             if (playbackService?.seekTo(target) == true) {
                 _playbackProgress.value = PlaybackProgressUiState(
-                    trackId = track.id,
+                    trackUri = track.uri,
                     positionMs = target,
                     durationMs = duration,
                     pendingSeekFraction = null
@@ -405,7 +587,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val next = PlaybackProgressUiState(
-            trackId = track.id,
+            trackUri = track.uri,
             positionMs = position,
             durationMs = duration,
             pendingSeekFraction = pendingFraction
@@ -424,13 +606,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val track = _uiState.value.currentTrack ?: return
         val safeFraction = fraction.coerceIn(0f, 1f)
         val currentProgress = _playbackProgress.value
+        val sameTrack = currentProgress.trackUri == track.uri
         val duration = currentProgress.durationMs.takeIf {
-            currentProgress.trackId == track.id && it > 0L
+            sameTrack && it > 0L
         } ?: track.durationMs.takeIf { it > 0L } ?: 0L
-        val progressForTrack = if (currentProgress.trackId == track.id) {
+        val progressForTrack = if (sameTrack) {
             currentProgress.copy(durationMs = duration)
         } else {
-            PlaybackProgressUiState(trackId = track.id, durationMs = duration)
+            PlaybackProgressUiState(trackUri = track.uri, durationMs = duration)
         }
 
         if (duration > 0L) {
@@ -462,7 +645,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     "Удаляется текущий трек id=${track.id}: воспроизведение не прерывается"
                 )
             }
-            trackDao.deleteTrack(track)
+            try {
+                trackDao.deleteTrack(track)
+                app.generatedTracks.deleteFile(track)
+                if (_editingGeneratedTrackId.value == track.id) {
+                    _editingGeneratedTrackId.value = null
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Не удалось удалить трек id=${track.id}", e)
+            }
         }
     }
 
@@ -474,14 +667,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun onDeleteDownloadedTrack(track: TrackEntity) {
         viewModelScope.launch {
-            try {
-                app.trackDownloads.deleteDownloadedTracks(listOf(track.uri))
-                Log.i(TAG, "Скачанный файл трека «${track.title}» удалён из памяти")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Не удалось удалить файл трека «${track.title}»: ${e.message}")
-            }
+            app.trackDownloads.deleteDownloadedTrack(track.uri, track.title)
         }
     }
 
@@ -550,50 +736,57 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun onAddFiles(uris: List<Uri>) {
         if (uris.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.value = _uiState.value.copy(isLoading = true)
-            val newTracks = mutableListOf<TrackEntity>()
-            for (uri in uris) {
-                SafTrackImporter.takePersistablePermission(app, uri)
-                val track = SafTrackImporter.extractTrackFromUri(app, uri)
-                if (track != null) {
-                    newTracks.add(track)
+            _uiState.update { it.copy(isLoading = true) }
+            try {
+                val newTracks = mutableListOf<TrackEntity>()
+                for (uri in uris) {
+                    SafTrackImporter.persistReadAccess(app, uri)
+                    newTracks.add(TrackEntity(uri = uri.toString(), title = ""))
                 }
+                val result = insertTracksAndCount(newTracks)
+                _uiState.update { it.copy(lastImportResult = result) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Не удалось импортировать выбранные файлы: ${e.message}", e)
+            } finally {
+                _uiState.update { it.copy(isLoading = false) }
             }
-            val result = insertTracksAndCount(newTracks)
-            _uiState.value = _uiState.value.copy(
-                isLoading = false,
-                lastImportResult = result
-            )
         }
     }
 
     fun onAddFolder(folderUri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.value = _uiState.value.copy(isLoading = true)
-            // Persistable-доступ забираем ОДИН раз и проверяем, что он сохранён:
-            // иначе после перезапуска автосканирование не сможет открыть папку.
-            val permissionSaved = SafTrackImporter.takePersistablePermission(app, folderUri)
-            val scannedTracks = SafTrackImporter.scanFolderRecursively(
-                app,
-                folderUri,
-                takePermission = false
-            )
-            val result = insertTracksAndCount(scannedTracks)
-            if (permissionSaved) {
-                // Папка запоминается для автоматического дочитывания новых файлов
-                // на старте, при возврате в foreground и открытии библиотеки.
-                app.folderImport.rememberFolder(folderUri.toString())
-            } else {
-                Log.w(
-                    TAG,
-                    "Папка не сохранена для автоимпорта: persistable-доступ не выдан"
+            _uiState.update { it.copy(isLoading = true) }
+            try {
+                // Persistable-доступ забираем ОДИН раз и проверяем, что он сохранён:
+                // иначе после перезапуска автосканирование не сможет открыть папку.
+                val permissionSaved = SafTrackImporter.takePersistablePermission(app, folderUri)
+                val scannedTracks = SafTrackImporter.scanFolderRecursively(
+                    app,
+                    folderUri,
+                    takePermission = false
                 )
+                val result = insertTracksAndCount(scannedTracks)
+                if (permissionSaved) {
+                    // Папка запоминается для автоматического дочитывания новых файлов
+                    // на старте, при возврате в foreground и открытии библиотеки.
+                    app.folderImport.rememberFolder(folderUri.toString())
+                } else {
+                    Log.w(
+                        TAG,
+                        "Папка не сохранена для автоимпорта: persistable-доступ не выдан"
+                    )
+                }
+                app.folderImport.markScannedNow()
+                _uiState.update { it.copy(lastImportResult = result) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Не удалось импортировать папку: ${e.message}", e)
+            } finally {
+                _uiState.update { it.copy(isLoading = false) }
             }
-            app.folderImport.markScannedNow()
-            _uiState.value = _uiState.value.copy(
-                isLoading = false,
-                lastImportResult = result
-            )
         }
     }
 
@@ -621,18 +814,19 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun consumeImportResult() {
-        _uiState.value = _uiState.value.copy(lastImportResult = null)
+        _uiState.update { it.copy(lastImportResult = null) }
     }
 
     override fun onCleared() {
-        if (isServiceBound) {
+        if (bindRequested) {
             try {
                 app.unbindService(serviceConnection)
             } catch (e: Exception) {
-                // Игнорируем
+                Log.w(TAG, "Не удалось отключиться от сервиса", e)
             }
-            isServiceBound = false
+            bindRequested = false
         }
+        playbackService = null
         super.onCleared()
     }
 

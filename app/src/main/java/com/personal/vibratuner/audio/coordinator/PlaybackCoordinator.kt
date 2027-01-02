@@ -22,7 +22,6 @@ data class QueuedMicroSound(
     val soundUri: String,
     val gain: Float,
     val maxDurationMs: Long,
-    val timestampMs: Long,
     val isPinnedAlarmPrelude: Boolean = false,
     /** true — это фейк-включение колонки (тот же звук по интервалу, без будильника). */
     val isFakePinnedMicrosound: Boolean = false,
@@ -85,13 +84,6 @@ sealed interface CoordinatorState {
         val gain: Float = 0.8f,
         val savedTrack: TrackEntity?,
         val resumeMusicAfter: Boolean,
-        /**
-         * С этапа 4 окно тишины микрозвуком ОТМЕНЯЕТСЯ, поэтому эти два поля
-         * всегда false/0L (оставлены для совместимости конструкторов и чтобы
-         * явно фиксировать «остаток окна не переносится»).
-         */
-        val wasInChoppyPause: Boolean = false,
-        val choppyPauseRemainingMs: Long = 0L,
         val queuedMicroSound: QueuedMicroSound? = null,
         /** true — это предзвук «Включение колонки» (звук + 10-секундная пауза перед будильником). */
         val isPinnedAlarmPrelude: Boolean = false,
@@ -231,12 +223,11 @@ sealed interface CoordinatorEvent {
         override val priority = EventPriority.MICROSOUND
     }
 
-    open class MicroSoundCompleted(val timestampMs: Long = System.currentTimeMillis()) : CoordinatorEvent {
+    data class MicroSoundCompleted(val timestampMs: Long = System.currentTimeMillis()) : CoordinatorEvent {
         override val priority = EventPriority.MICROSOUND
-        companion object : MicroSoundCompleted(0L)
     }
 
-    data class MicroSoundError(val error: Throwable?) : CoordinatorEvent {
+    data class MicroSoundError(val error: Throwable?, val timestampMs: Long = System.currentTimeMillis()) : CoordinatorEvent {
         override val priority = EventPriority.MICROSOUND
     }
 
@@ -255,7 +246,8 @@ sealed interface CoordinatorEvent {
      */
     data class PreviewPlay(
         val track: TrackEntity,
-        val pausedPositionMs: Long = 0L
+        val pausedPositionMs: Long = 0L,
+        val isMicrosound: Boolean = false
     ) : CoordinatorEvent {
         override val priority = EventPriority.MUSIC
     }
@@ -289,8 +281,6 @@ sealed interface CoordinatorAction {
     data class PreparePausedMusic(val track: TrackEntity, val positionMs: Long) : CoordinatorAction
     data class LogMessage(val message: String, val isWarning: Boolean = true) : CoordinatorAction
 
-    data class StartChoppyPauseTimer(val durationMs: Long) : CoordinatorAction
-
     /**
      * Начать окно тишины прерывистой музыки: плеер продолжает играть, усиление
      * музыки становится 0, позиция [positionMs] запоминается для возврата.
@@ -318,7 +308,7 @@ sealed interface CoordinatorAction {
      * Запустить предпрослушивание трека тем же плеером музыки, но БЕЗ очереди,
      * сохранения сессии, мини-плеера и уведомления.
      */
-    data class StartTrackPreview(val track: TrackEntity) : CoordinatorAction
+    data class StartTrackPreview(val track: TrackEntity, val isMicrosound: Boolean = false) : CoordinatorAction
 
     /** Остановить предпрослушивание (плеер музыки останавливается). */
     object StopTrackPreview : CoordinatorAction
@@ -335,8 +325,7 @@ data class TransitionResult(
  */
 class PlaybackCoordinator(
     initialState: CoordinatorState = CoordinatorState.Idle,
-    private val defaultWatchdogTimeoutMs: Long = 15_000L,
-    private val zoneId: ZoneId = ZoneId.systemDefault()
+    private val zoneId: ZoneId? = null
 ) {
     var state: CoordinatorState = initialState
         private set
@@ -350,10 +339,33 @@ class PlaybackCoordinator(
     /**
      * Музыка запущена будильником. Флаг живёт в координаторе и переживает
      * паузу музыки на время микрозвука/окна тишины, чтобы currentSound
-     * после возврата музыки снова показывал ALARM. Меняется только событиями
-     * и не влияет на воспроизведение.
+     * после возврата музыки снова показывал ALARM. Сервис по этому же флагу
+     * отличает сеанс от ручной музыки для Bluetooth и таймера выключения.
      */
-    private var alarmMusicActive: Boolean = false
+    var alarmMusicActive: Boolean = false
+        private set
+
+    /** Таймер не прерывает микрозвук и не меняет длительность сеанса. */
+    fun expireSleepTimer(): List<CoordinatorAction> {
+        if (alarmMusicActive) return emptyList()
+        return when (val current = state) {
+            is CoordinatorState.MicroSoundActive -> {
+                state = current.copy(resumeMusicAfter = false)
+                emptyList()
+            }
+            is CoordinatorState.MusicPlaying, is CoordinatorState.ChoppyPauseActive ->
+                processEvent(CoordinatorEvent.UserPause)
+            else -> emptyList()
+        }
+    }
+
+    /** При потере колонки отбрасываем и ожидающий звук. Ручная музыка сохраняется. */
+    fun cancelScheduledMicrosounds(): List<CoordinatorAction> {
+        val current = state as? CoordinatorState.MicroSoundActive ?: return emptyList()
+        state = current.copy(queuedMicroSound = null)
+        return listOf(CoordinatorAction.StopMicroSoundTrack) +
+            processEvent(CoordinatorEvent.MicroSoundCompleted())
+    }
 
     /**
      * Глобальные «Часы тишины» (этап 4). Значение кладёт сервис из того же
@@ -372,7 +384,7 @@ class PlaybackCoordinator(
 
     /** true — в момент [timestampMs] действуют включённые и корректные «Часы тишины». */
     fun isWithinQuietHours(timestampMs: Long = System.currentTimeMillis()): Boolean =
-        QuietHoursCalculator.isWithinQuietHours(timestampMs, quietHoursSettings, zoneId)
+        QuietHoursCalculator.isWithinQuietHours(timestampMs, quietHoursSettings, zoneId ?: ZoneId.systemDefault())
 
     /**
      * Единственный звук, который слышен прямо сейчас; `null` — тишина.
@@ -636,14 +648,13 @@ class PlaybackCoordinator(
      * известно, что трек РЕАЛЬНО начал звучать ([recordInHistory] = false —
      * возврат назад по истории, тогда покидаемый трек в историю не попадает).
      */
-    fun onMusicTrackStarted(track: TrackEntity?, recordInHistory: Boolean = true) {
-        if (track != null) {
-            trackHistory.recordStart(track, recordInHistory)
-        }
+    fun onMusicTrackStarted(track: TrackEntity, recordInHistory: Boolean = true) {
         val current = state
         if (current !is CoordinatorState.MusicPlaying) return
-        if (current.currentTrack == track) return
-        state = current.copy(currentTrack = track)
+        trackHistory.recordStart(track, recordInHistory)
+        // При повторном старте единственного трека TrackEnded уже скрыл
+        // уведомление. После «Следующего» с паузы меняется и признак паузы.
+        state = current.copy(currentTrack = track, isPaused = false)
         refreshCurrentSound()
     }
 
@@ -675,11 +686,8 @@ class PlaybackCoordinator(
                     alarmMusicActive = event.isAlarm
                 }
             }
-            is CoordinatorEvent.UserResume -> {
-                if (state is CoordinatorState.MusicPlaying) {
-                    alarmMusicActive = false
-                }
-            }
+            is CoordinatorEvent.UserResume,
+            is CoordinatorEvent.UserNext,
             is CoordinatorEvent.UserPrevious -> {
                 // Ручное управление: режим усиления будильника больше не действует.
                 if (state is CoordinatorState.MusicPlaying) {
@@ -832,7 +840,7 @@ class PlaybackCoordinator(
                 // сессии, поэтому вмешаться некуда.
                 TransitionResult(
                     newState = CoordinatorState.Previewing(event.track),
-                    actions = listOf(CoordinatorAction.StartTrackPreview(event.track))
+                    actions = listOf(CoordinatorAction.StartTrackPreview(event.track, event.isMicrosound))
                 )
             }
             else -> TransitionResult(CoordinatorState.Idle, emptyList())
@@ -865,7 +873,7 @@ class PlaybackCoordinator(
                 } else {
                     TransitionResult(
                         newState = current.copy(previewTrack = event.track),
-                        actions = listOf(CoordinatorAction.StartTrackPreview(event.track))
+                        actions = listOf(CoordinatorAction.StartTrackPreview(event.track, event.isMicrosound))
                     )
                 }
             }
@@ -996,7 +1004,7 @@ class PlaybackCoordinator(
                         pausedTrack = current.currentTrack,
                         pausedPositionMs = event.pausedPositionMs.coerceAtLeast(0L)
                     ),
-                    actions = listOf(CoordinatorAction.StartTrackPreview(event.track))
+                    actions = listOf(CoordinatorAction.StartTrackPreview(event.track, event.isMicrosound))
                 )
             }
             is CoordinatorEvent.UserNext -> {
@@ -1083,6 +1091,18 @@ class PlaybackCoordinator(
                 }
             }
             is CoordinatorEvent.TrackError -> {
+                // Ошибка может прийти уже после паузы или при восстановлении
+                // сессии. Переход на следующий трек включил бы музыку сам.
+                if (current.isPaused) {
+                    trackHistory.clear()
+                    return TransitionResult(
+                        newState = CoordinatorState.Idle,
+                        actions = listOf(
+                            CoordinatorAction.LogMessage("Трек на паузе недоступен: ${event.error?.message}"),
+                            CoordinatorAction.StopMusicPlayback
+                        )
+                    )
+                }
                 // При ошибке: не падаем, логируем, пробуем следующий трек
                 TransitionResult(
                     newState = current,
@@ -1162,8 +1182,6 @@ class PlaybackCoordinator(
                         gain = event.gain,
                         savedTrack = current.savedTrack,
                         resumeMusicAfter = current.resumePlaybackAfter,
-                        wasInChoppyPause = false,
-                        choppyPauseRemainingMs = 0L,
                         isPinnedAlarmPrelude = event.isPinnedAlarmPrelude,
                         isFakePinnedMicrosound = event.isFakePinnedMicrosound,
                         displayName = event.displayName,
@@ -1345,7 +1363,6 @@ class PlaybackCoordinator(
                                 soundUri = event.soundUri,
                                 gain = event.gain,
                                 maxDurationMs = event.maxDurationMs,
-                                timestampMs = event.timestampMs,
                                 isPinnedAlarmPrelude = event.isPinnedAlarmPrelude,
                                 isFakePinnedMicrosound = event.isFakePinnedMicrosound,
                                 displayName = event.displayName
@@ -1384,13 +1401,6 @@ class PlaybackCoordinator(
                     "Ошибка воспроизведения микрозвука: ${event.error?.message}"
                 } else null
                 completeMicroSoundOrPlayQueued(current, event, warning)
-            }
-            event is CoordinatorEvent.ChoppyPauseCompleted -> {
-                // Если прерывистая пауза истекла во время воспроизведения микрозвука
-                TransitionResult(
-                    newState = current.copy(wasInChoppyPause = false, choppyPauseRemainingMs = 0L),
-                    actions = emptyList()
-                )
             }
             event is CoordinatorEvent.WatchdogTimeoutTick -> {
                 if (event.currentTimestampMs - current.startedAtMs >= current.maxDurationMs) {
@@ -1446,7 +1456,13 @@ class PlaybackCoordinator(
         // Этап 4: ожидающий микрозвук тоже не начинает играть в «Часы тишины»
         // (тишина могла начаться, пока звучал предыдущий звук). Он отбрасывается,
         // музыка возвращается обычным путём — звук не «залипает» в очереди.
-        if (queued != null && isWithinQuietHours()) {
+        val now = when (event) {
+            is CoordinatorEvent.MicroSoundCompleted -> event.timestampMs
+            is CoordinatorEvent.MicroSoundError -> event.timestampMs
+            is CoordinatorEvent.WatchdogTimeoutTick -> event.currentTimestampMs
+            else -> System.currentTimeMillis()
+        }
+        if (queued != null && isWithinQuietHours(now)) {
             actions.add(
                 CoordinatorAction.LogMessage(
                     "Ожидающий микрозвук пропущен: сейчас «Часы тишины»",
@@ -1458,18 +1474,12 @@ class PlaybackCoordinator(
         if (queued != null) {
             // Воспроизводим ожидающий из очереди
             actions.add(CoordinatorAction.PlayMicroSoundTrack(queued.soundUri, queued.gain))
-            val now = queued.timestampMs
-            val elapsed = (now - current.startedAtMs).coerceAtLeast(0L)
-            val updatedRemainingPause = (current.choppyPauseRemainingMs - elapsed).coerceAtLeast(0L)
             return TransitionResult(
                 newState = CoordinatorState.MicroSoundActive(
                     soundUri = queued.soundUri,
                     gain = queued.gain,
                     savedTrack = current.savedTrack,
                     resumeMusicAfter = current.resumeMusicAfter,
-                    wasInChoppyPause = current.wasInChoppyPause && updatedRemainingPause > 0,
-                    choppyPauseRemainingMs = updatedRemainingPause,
-                    queuedMicroSound = null,
                     isPinnedAlarmPrelude = queued.isPinnedAlarmPrelude,
                     isFakePinnedMicrosound = queued.isFakePinnedMicrosound,
                     displayName = queued.displayName,
@@ -1480,39 +1490,6 @@ class PlaybackCoordinator(
             )
         }
 
-        // Очередь пуста: если микрозвук играл во время прерывистой паузы и пауза еще не закончилась.
-        // С этапа 4 этот путь недостижим (окно тишины микрозвуком отменяется,
-        // wasInChoppyPause всегда false); оставлен как защита от старых состояний.
-        if (current.wasInChoppyPause && current.choppyPauseRemainingMs > 0) {
-            val eventTime = when (event) {
-                is CoordinatorEvent.MicroSoundCompleted -> if (event.timestampMs > 0L) event.timestampMs else null
-                is CoordinatorEvent.WatchdogTimeoutTick -> event.currentTimestampMs
-                else -> null
-            }
-            val elapsed = if (eventTime != null && eventTime >= current.startedAtMs) {
-                (eventTime - current.startedAtMs).coerceAtLeast(0L)
-            } else if (current.startedAtMs > 1_000_000_000L) {
-                (System.currentTimeMillis() - current.startedAtMs).coerceAtLeast(0L)
-            } else {
-                0L
-            }
-            val remaining = (current.choppyPauseRemainingMs - elapsed).coerceAtLeast(0L)
-            if (remaining > 0) {
-                val resumeTime = eventTime ?: System.currentTimeMillis()
-                actions.add(CoordinatorAction.StartChoppyPauseTimer(remaining))
-                return TransitionResult(
-                    newState = CoordinatorState.ChoppyPauseActive(
-                        savedTrack = current.savedTrack,
-                        resumePlaybackAfter = current.resumeMusicAfter,
-                        startedAtMs = resumeTime,
-                        maxDurationMs = remaining
-                    ),
-                    actions = actions
-                )
-            }
-        }
-
-        // Возврат к музыке (с той же позиции без нарастания) или в покой
         return resumeMusicOrIdle(current.savedTrack, current.resumeMusicAfter, actions)
     }
 

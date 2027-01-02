@@ -78,13 +78,6 @@ interface PlaylistDao {
     /** Вставка одного трека; -1, если такой URI уже есть в плейлисте. */
     suspend fun insertTrack(playlistId: Long, track: PlaylistTrackInput, addedAt: Long): Long
 
-    /** Пакетная вставка; возвращает число реально добавленных треков. */
-    suspend fun insertTracks(
-        playlistId: Long,
-        tracks: List<PlaylistTrackInput>,
-        addedAt: Long
-    ): Int
-
     /** Удаление по URI; возвращает число удалённых строк (0 или 1). */
     suspend fun deleteTrack(playlistId: Long, trackUri: String): Int
 

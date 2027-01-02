@@ -215,4 +215,63 @@ class QuietHoursCalculatorTest {
         assertEquals(7 * 60, defaults.endMinuteOfDay)
         assertTrue(defaults.isValid)
     }
+
+    @Test
+    fun shiftWithLongIntervalReenteringQuietHours_neverReturnsInsideQuietHours() {
+        val settings = QuietHoursSettings(
+            enabled = true,
+            startMinuteOfDay = minutes(22, 0),
+            endMinuteOfDay = minutes(8, 0)
+        )
+        val trigger = at(23, 0)
+
+        // 08:00 + 15 ч = 23:00 (снова внутри тихих часов 22:00..08:00) ->
+        // сдвиг обязан вывести триггер на окончание тихих часов.
+        val shifted = QuietHoursCalculator.shiftIfWithinQuietHours(
+            triggerEpochMs = trigger,
+            settings = settings,
+            minIntervalMinutes = 15 * 60,
+            maxIntervalMinutes = 15 * 60,
+            random = Random(1),
+            zoneId = zone
+        )
+
+        assertFalse(QuietHoursCalculator.isWithinQuietHours(shifted, settings, zone))
+        assertEquals(at(8, 0, dayOffset = 2L), shifted)
+    }
+
+    @Test
+    fun shiftDuringDstFallBackOverlap_resolvesLaterOffsetWithoutSkippingDay() {
+        val berlin = ZoneId.of("Europe/Berlin")
+        val settings = QuietHoursSettings(
+            enabled = true,
+            startMinuteOfDay = minutes(1, 0),
+            endMinuteOfDay = minutes(2, 30)
+        )
+        val secondPass0215 = LocalDate.of(2026, 10, 25)
+            .atTime(2, 15)
+            .atZone(berlin)
+            .withLaterOffsetAtOverlap()
+            .toInstant()
+            .toEpochMilli()
+
+        val shifted = QuietHoursCalculator.shiftIfWithinQuietHours(
+            triggerEpochMs = secondPass0215,
+            settings = settings,
+            minIntervalMinutes = 10,
+            maxIntervalMinutes = 10,
+            random = Random(1),
+            zoneId = berlin
+        )
+
+        val expected = LocalDate.of(2026, 10, 25)
+            .atTime(2, 40)
+            .atZone(berlin)
+            .withLaterOffsetAtOverlap()
+            .toInstant()
+            .toEpochMilli()
+
+        assertEquals(expected, shifted)
+        assertFalse(QuietHoursCalculator.isWithinQuietHours(shifted, settings, berlin))
+    }
 }

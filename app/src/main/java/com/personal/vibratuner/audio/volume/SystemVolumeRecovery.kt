@@ -2,6 +2,7 @@ package com.personal.vibratuner.audio.volume
 
 import android.content.Context
 import android.util.Log
+import com.personal.vibratuner.service.SoundPlaybackService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +28,10 @@ object SystemVolumeRecovery {
 
     /** Восстановление в уже существующей корутине (дождаться записи резерва). */
     suspend fun recoverIfPending(context: Context) {
+        if (SoundPlaybackService.hasLiveVolumeController()) {
+            Log.i(TAG, "Recovery пропущен: активен контроллер сервиса")
+            return
+        }
         try {
             val controller = SystemVolumeController(
                 backend = AndroidVolumeBackend(context.applicationContext),

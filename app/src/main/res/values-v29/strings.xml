@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="playlist_download_in_progress">Скачивается в Download/VibraTuner</string>
+    <string name="playlist_download_done">Скачано в Download/VibraTuner</string>
+</resources>

@@ -2,11 +2,11 @@ package com.personal.vibratuner.ui.playlist
 
 import android.app.Application
 import android.util.Log
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.personal.vibratuner.VibraTunerApplication
-import com.personal.vibratuner.core.config.AppConfig
-import com.personal.vibratuner.data.download.DownloadableTrack
+import com.personal.vibratuner.audio.coordinator.PlaybackOrigin
 import com.personal.vibratuner.data.download.PlaylistDownloadKeys
 import com.personal.vibratuner.data.download.PlaylistDownloadState
 import com.personal.vibratuner.data.local.db.CatalogPlaylistInput
@@ -44,10 +44,7 @@ import java.io.File
 class AuthorPlaylistsViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as VibraTunerApplication
-    private val repository = AuthorManifestRepository(
-        manifestUrl = AppConfig.AUTHOR_MANIFEST_URL,
-        cacheFile = File(app.filesDir, AuthorManifestRepository.CACHE_FILE_NAME)
-    )
+    private val repository = app.authorManifest
     private val queuePlayer = PlaylistQueuePlayer(app, TAG)
 
     private val _state = MutableStateFlow(AuthorPlaylistsUiState())
@@ -159,10 +156,6 @@ class AuthorPlaylistsViewModel(application: Application) : AndroidViewModel(appl
     private var loadRequested = false
     private var cachedIconsRequested = false
 
-    init {
-        queuePlayer.bind()
-    }
-
     /** Первое открытие вкладки: одна попытка за сессию, дальше — только вручную. */
     fun loadIfNeeded() {
         if (loadRequested) return
@@ -207,6 +200,7 @@ class AuthorPlaylistsViewModel(application: Application) : AndroidViewModel(appl
 
     private fun load() {
         if (_state.value.isLoading) return
+        queuePlayer.bind()
         _state.value = _state.value.copy(isLoading = true)
         viewModelScope.launch {
             val result = repository.load()
@@ -307,6 +301,8 @@ class AuthorPlaylistsViewModel(application: Application) : AndroidViewModel(appl
                         "восстановлено ${assignments.size}"
                 )
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "Не удалось выполнить самовосстановление каталога: ${e.message}")
         }
@@ -353,6 +349,8 @@ class AuthorPlaylistsViewModel(application: Application) : AndroidViewModel(appl
                     }
                     created
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Ошибка добавления плейлиста «${playlist.name}»: ${e.message}", e)
                 false
@@ -376,18 +374,7 @@ class AuthorPlaylistsViewModel(application: Application) : AndroidViewModel(appl
      * После успеха трек становится самостоятельной строкой библиотеки.
      */
     fun downloadTrack(track: PlaylistTrackUi) {
-        if (!PlaylistDownloadKeys.isDownloadable(track.trackUri)) {
-            Log.i(TAG, "Трек «${track.title}» не скачивается (не https)")
-            return
-        }
-        app.trackDownloads.downloadTrack(
-            DownloadableTrack(
-                url = track.trackUri,
-                title = track.title,
-                artist = track.artist?.takeIf { it.isNotBlank() },
-                durationMs = track.durationMs
-            )
-        )
+        app.trackDownloads.downloadTrack(track.toDownloadableTrack())
     }
 
     /**
@@ -397,16 +384,8 @@ class AuthorPlaylistsViewModel(application: Application) : AndroidViewModel(appl
      * сервис существующим путём координатора.
      */
     fun deleteDownloadedTrack(track: PlaylistTrackUi) {
-        if (!PlaylistDownloadKeys.isDownloadable(track.trackUri)) return
         viewModelScope.launch {
-            try {
-                app.trackDownloads.deleteDownloadedTracks(listOf(track.trackUri))
-                Log.i(TAG, "Скачанный файл трека «${track.title}» удалён из памяти")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Не удалось удалить файл трека «${track.title}»: ${e.message}")
-            }
+            app.trackDownloads.deleteDownloadedTrack(track.trackUri, track.title)
         }
     }
 
@@ -418,10 +397,11 @@ class AuthorPlaylistsViewModel(application: Application) : AndroidViewModel(appl
     fun deleteDownloadedPlaylist(playlist: AuthorManifestPlaylist) {
         val urls = playlist.tracks.map { it.url }
         if (!PlaylistDownloadKeys.hasDownloadableTracks(urls)) return
+        val keysToCancel = downloadKeysFor(playlist)
         viewModelScope.launch {
             withContext(NonCancellable) {
                 try {
-                    app.trackDownloads.cancelPlaylist(downloadKeyFor(playlist))
+                    keysToCancel.forEach { key -> app.trackDownloads.cancelPlaylist(key) }
                     app.trackDownloads.deleteDownloadedTracks(urls)
                     Log.i(
                         TAG,
@@ -445,12 +425,23 @@ class AuthorPlaylistsViewModel(application: Application) : AndroidViewModel(appl
      * id локального плейлиста (общий прогресс с сеткой «Моей коллекции»),
      * у недобавленного — стабильный отрицательный ключ каталога.
      */
-    fun downloadKeyFor(playlist: AuthorManifestPlaylist): Long {
+    private fun downloadKeyFor(playlist: AuthorManifestPlaylist): Long {
         val localId = catalogLocalIds.value[playlist.id]
         return if (localId != null) {
             PlaylistDownloadKeys.libraryPlaylist(localId)
         } else {
             PlaylistDownloadKeys.catalogPlaylist(playlist.id)
+        }
+    }
+
+    /** Все возможные ключи загрузки (и локальный, и каталожный) для чистой отмены. */
+    private fun downloadKeysFor(playlist: AuthorManifestPlaylist): List<Long> {
+        val catalogKey = PlaylistDownloadKeys.catalogPlaylist(playlist.id)
+        val localId = catalogLocalIds.value[playlist.id]
+        return if (localId != null) {
+            listOf(PlaylistDownloadKeys.libraryPlaylist(localId), catalogKey)
+        } else {
+            listOf(catalogKey)
         }
     }
 
@@ -483,11 +474,11 @@ class AuthorPlaylistsViewModel(application: Application) : AndroidViewModel(appl
      * продолжить запись и прогресс «завис» бы.
      */
     fun cancelCatalogDownload(playlist: AuthorManifestPlaylist) {
-        val key = downloadKeyFor(playlist)
+        val keys = downloadKeysFor(playlist)
         viewModelScope.launch {
             withContext(NonCancellable) {
                 try {
-                    app.trackDownloads.cancelPlaylist(key)
+                    keys.forEach { key -> app.trackDownloads.cancelPlaylist(key) }
                     Log.i(TAG, "Скачивание «${playlist.name}» отменено")
                 } catch (e: CancellationException) {
                     throw e
@@ -522,7 +513,7 @@ class AuthorPlaylistsViewModel(application: Application) : AndroidViewModel(appl
             "Запуск плейлиста «От автора» «${playlist.name}»: " +
                 "треков ${queue.size}, индекс старта $startIndex"
         )
-        queuePlayer.playQueue(queue, startIndex)
+        queuePlayer.playQueue(queue, startIndex, PlaybackOrigin.AuthorPlaylist(playlist.id))
     }
 
     override fun onCleared() {
@@ -536,6 +527,7 @@ class AuthorPlaylistsViewModel(application: Application) : AndroidViewModel(appl
 }
 
 /** Состояние блока «От автора». */
+@Immutable
 data class AuthorPlaylistsUiState(
     val isLoading: Boolean = false,
     /** Есть данные (из сети или кеша), которые можно показать. */

@@ -25,16 +25,22 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.view.WindowCompat
 import com.personal.vibratuner.R
+import com.personal.vibratuner.core.platform.PlatformCompat
 import com.personal.vibratuner.theme.AppTheme
 
 /**
@@ -63,18 +69,33 @@ fun HelpDialog(
     dismissible: Boolean = true
 ) {
     val dimens = AppTheme.dimens
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
     val paragraphs = remember(body) { splitHelpParagraphs(body) }
-    val bodyMaxHeight =
-        LocalConfiguration.current.screenHeightDp.dp * dimens.helpDialogBodyMaxHeightFraction
+    val windowHeight = LocalWindowInfo.current.containerSize.height
+    val shortWindow = with(LocalDensity.current) { windowHeight.toDp() < dimens.compactHeightBreakpoint }
+    val gap = if (shortWindow) dimens.spacingSm else dimens.spacingMd
+    val bodyMaxHeight = with(LocalDensity.current) {
+        windowHeight.toDp() * dimens.helpDialogBodyMaxHeightFraction
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
             dismissOnBackPress = dismissible,
             dismissOnClickOutside = dismissible,
-            usePlatformDefaultWidth = false
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
         )
     ) {
+        val view = LocalView.current
+        SideEffect {
+            val window = view.findDialogWindow() ?: return@SideEffect
+            PlatformCompat.configureEdgeToEdgeDialogWindow(window)
+            WindowCompat.getInsetsController(window, view).apply {
+                isAppearanceLightStatusBars = false
+                isAppearanceLightNavigationBars = false
+            }
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -84,9 +105,9 @@ fun HelpDialog(
                 // Для обязательного окна (dismissible = false) этот жест выключен.
                 .pointerInput(dismissible) {
                     if (!dismissible) return@pointerInput
-                    detectTapGestures { onDismiss() }
+                    detectTapGestures { latestOnDismiss() }
                 }
-                .padding(dimens.spacingLg),
+                .padding(if (shortWindow) dimens.spacingSm else dimens.spacingMd),
             contentAlignment = Alignment.Center
         ) {
             Surface(
@@ -102,7 +123,7 @@ fun HelpDialog(
                     // Поверхность поглощает тапы, чтобы они не закрывали диалог.
                     .pointerInput(Unit) { detectTapGestures { } }
             ) {
-                Column(modifier = Modifier.padding(dimens.spacingLg)) {
+                Column(modifier = Modifier.padding(if (shortWindow) dimens.spacingSm else dimens.spacingMd)) {
                     Text(
                         text = title,
                         style = MaterialTheme.typography.titleLarge,
@@ -110,12 +131,13 @@ fun HelpDialog(
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    Spacer(modifier = Modifier.height(dimens.spacingMd))
+                    Spacer(modifier = Modifier.height(gap))
 
                     // Текст ограничен по высоте и прокручивается: и короткая,
                     // и очень длинная справка выглядят одинаково аккуратно.
                     Column(
                         modifier = Modifier
+                            .weight(1f, fill = false)
                             .heightIn(max = bodyMaxHeight)
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(dimens.spacingMd)
@@ -133,7 +155,7 @@ fun HelpDialog(
                         extraContent()
                     }
 
-                    Spacer(modifier = Modifier.height(dimens.spacingMd))
+                    Spacer(modifier = Modifier.height(gap))
 
                     TextButton(
                         onClick = onDismiss,

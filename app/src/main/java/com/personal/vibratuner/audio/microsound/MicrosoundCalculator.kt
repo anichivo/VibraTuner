@@ -24,7 +24,7 @@ object MicrosoundCalculator {
         if (safeMin == safeMax) {
             return safeMin
         }
-        return random.nextInt(safeMin, safeMax + 1)
+        return random.nextLong(safeMin.toLong(), safeMax.toLong() + 1L).toInt()
     }
 
     /**

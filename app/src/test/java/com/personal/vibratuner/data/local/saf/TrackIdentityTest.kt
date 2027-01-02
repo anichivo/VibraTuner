@@ -27,6 +27,13 @@ class TrackIdentityTest {
     // --- 1. Канонический ключ одинаков для tree-URI и документ-URI ---
 
     @Test
+    fun mixedEscapesPreserveSupplementaryCharacters() {
+        val raw = "content://$authority/document/primary%3AMusic%2F🎧%20тест.mp3"
+        val encoded = raw.replace("🎧", "%F0%9F%8E%A7")
+        assertEquals(TrackIdentity.keyOf(encoded), TrackIdentity.keyOf(raw))
+    }
+
+    @Test
     fun treeUriAndDocumentUriOfSameFile_haveSameKey() {
         assertEquals(TrackIdentity.keyOf(folderUri), TrackIdentity.keyOf(singleFileUri))
     }

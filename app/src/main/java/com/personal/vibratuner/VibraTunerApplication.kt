@@ -1,29 +1,46 @@
 package com.personal.vibratuner
 
 import android.app.Application
+import com.personal.vibratuner.core.platform.BluetoothAudioMonitor
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
+import android.content.res.Configuration
 import android.util.Log
+import com.personal.vibratuner.core.i18n.AppLocale
 import com.personal.vibratuner.audio.volume.SystemVolumeRecovery
 import com.personal.vibratuner.data.download.DownloadedDurationBackfill
+import com.personal.vibratuner.core.platform.PlatformCompat
 import com.personal.vibratuner.data.download.MediaStoreDownloadStore
 import com.personal.vibratuner.data.download.TrackDownloadManager
 import com.personal.vibratuner.data.download.TrackDownloadStore
 import com.personal.vibratuner.data.local.datastore.DataStoreEqualizerSettingsStore
 import com.personal.vibratuner.data.local.datastore.DataStoreSavedFolderStore
 import com.personal.vibratuner.data.local.datastore.MusicPreferencesDataStore
+import com.personal.vibratuner.data.local.datastore.dataStore
+import com.personal.vibratuner.data.youtube.PLUGIN_PACKAGE
+import com.personal.vibratuner.data.youtube.YouTubeUpdateHistory
+import com.personal.vibratuner.data.youtube.AndroidYouTubeEngine
+import com.personal.vibratuner.data.youtube.AndroidYouTubeLibrary
+import com.personal.vibratuner.data.youtube.YouTubeManager
+import com.personal.vibratuner.data.youtube.YouTubePlugin
+import com.personal.vibratuner.data.youtube.PluginStatus
+import kotlinx.coroutines.flow.first
 import com.personal.vibratuner.data.local.db.AppDatabase
 import com.personal.vibratuner.data.local.db.TrackEntity
 import com.personal.vibratuner.data.local.db.TrackSource
 import com.personal.vibratuner.data.local.saf.FolderImportSync
 import com.personal.vibratuner.data.local.saf.SafSavedFolderScanner
+import com.personal.vibratuner.data.local.saf.SafTrackImporter
 import com.personal.vibratuner.data.local.saf.TrackImportInserter
 import com.personal.vibratuner.data.remote.AuthorManifestRepository
 import com.personal.vibratuner.data.remote.PlaylistIconCache
 import com.personal.vibratuner.data.remote.PlaylistIconFiles
 import com.personal.vibratuner.data.repository.EqualizerRepository
 import com.personal.vibratuner.data.repository.PlaylistRepository
+import com.personal.vibratuner.data.local.generated.GeneratedTrackStore
+import com.personal.vibratuner.audio.generator.GeneratorPreset
+import kotlinx.coroutines.flow.MutableStateFlow
 import com.personal.vibratuner.data.repository.UpdateRepository
 import com.personal.vibratuner.data.remote.UpdateChecker
 import com.personal.vibratuner.service.SoundPlaybackService
@@ -33,6 +50,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -47,12 +65,33 @@ class VibraTunerApplication : Application() {
      * удалённого плейлиста). Живёт столько же, сколько процесс.
      */
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    internal val generatorSettings = MutableStateFlow(
+        GeneratorPreset.PULSE.sound.copy(volume = 70).newVariation()
+    )
+    internal val generatedTracks by lazy { GeneratedTrackStore(this, database.trackDao(), appScope) }
+
+    internal val youtubePlugin: YouTubePlugin by lazy { YouTubePlugin(this) { youtube.invalidate() } }
+    internal val youtube by lazy {
+        YouTubeManager(
+            appScope, {
+                youtubePlugin.state.value == PluginStatus.AVAILABLE && preferencesDataStore.youtubePluginEnabledFlow.first()
+            },
+            AndroidYouTubeEngine(this), AndroidYouTubeLibrary(this, database.trackDao()), cacheDir,
+            YouTubeUpdateHistory(dataStore, installedAt = {
+                runCatching { packageManager.getPackageInfo(PLUGIN_PACKAGE, 0).firstInstallTime }
+                    .getOrDefault(Long.MAX_VALUE)
+            })
+        ) { android.util.Log.w("YouTube", it.javaClass.simpleName) }
+    }
 
     lateinit var playlistRepository: PlaylistRepository
         private set
 
     lateinit var preferencesDataStore: MusicPreferencesDataStore
         private set
+    val bluetoothAudio by lazy {
+        BluetoothAudioMonitor(this, preferencesDataStore.scheduleBluetoothFlow, appScope)
+    }
 
     /**
      * Настройки эквалайзера (Part 1). Один репозиторий на приложение; значения
@@ -76,6 +115,9 @@ class VibraTunerApplication : Application() {
      */
     lateinit var folderImport: FolderImportSync
         private set
+    val trackInserter by lazy {
+        TrackImportInserter(database.trackDao()) { SafTrackImporter.readMetadata(this, it) }
+    }
 
     /**
      * Скачивание треков добавленных плейлистов (часть 3). Один менеджер на
@@ -117,8 +159,23 @@ class VibraTunerApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        AppLocale.applyDefaultLocale(this)
+        // Old monolithic builds extracted ~150 MB here. Do not touch files/youtube,
+        // MediaStore, the database or DataStore. Files.walk does not follow symlinks.
+        appScope.launch(Dispatchers.IO) {
+            val legacy = File(noBackupFilesDir, "youtubedl-android").toPath()
+            if (java.nio.file.Files.exists(legacy)) {
+                runCatching {
+                    java.nio.file.Files.walk(legacy).use { paths ->
+                        paths.sorted(Comparator.reverseOrder()).forEach(java.nio.file.Files::deleteIfExists)
+                    }
+                }.onFailure { Log.w("YouTube", "Legacy engine cleanup failed", it) }
+            }
+        }
         database = AppDatabase.getInstance(this)
-        playlistRepository = PlaylistRepository(database.playlistDao(), database.alarmDao())
+        playlistRepository = PlaylistRepository(
+            database.playlistDao(), database.alarmDao(), database.trackDao().getAllTracksFlow()
+        )
         preferencesDataStore = MusicPreferencesDataStore(this)
         equalizerRepository = EqualizerRepository(DataStoreEqualizerSettingsStore(this))
         // Часть 1 проверки обновлений: данные GitHub Releases в существующем
@@ -131,11 +188,9 @@ class VibraTunerApplication : Application() {
             installedVersionName = { AppVersion.currentName(this) },
             scope = appScope
         )
-        updateRepository.checkOnAppStartIfDue()
         trackDownloads = TrackDownloadManager(
             store = TrackDownloadStore(File(filesDir, TrackDownloadStore.DIRECTORY_NAME)),
-            // Новые файлы — в общую папку Download/VibraTuner через MediaStore.
-            publicStore = MediaStoreDownloadStore(this),
+            publicStore = PlatformCompat.downloadsCollection()?.let { MediaStoreDownloadStore(this, it) },
             // Stage 2: трек, скачанный по ОДНОМУ, становится самостоятельной
             // строкой библиотеки. URI — тот же https-адрес, поэтому файл не
             // дублируется, а воспроизведение находит локальную копию по URL.
@@ -180,6 +235,15 @@ class VibraTunerApplication : Application() {
             }
         )
         appScope.launch(Dispatchers.IO) {
+            if (!AppLocale.hasCachedLanguage(this@VibraTunerApplication)) {
+                val stored = preferencesDataStore.appLanguageFlow.first()
+                AppLocale.saveLanguage(this@VibraTunerApplication, stored)
+                refreshNotificationChannel()
+            }
+            // Короткая отсрочка разгружает холодный старт от фонового IO и сети,
+            // чтобы первые кадры UI и чтение БД шли без конкуренции за ресурсы.
+            delay(STARTUP_BACKGROUND_WORK_DELAY_MS)
+            updateRepository.checkOnAppStartIfDue()
             try {
                 downloadedDurationBackfill.runOnce()
             } catch (e: CancellationException) {
@@ -191,7 +255,7 @@ class VibraTunerApplication : Application() {
         folderImport = FolderImportSync(
             savedFolder = DataStoreSavedFolderStore(preferencesDataStore),
             scanner = SafSavedFolderScanner(this),
-            inserter = TrackImportInserter(database.trackDao()),
+            inserter = trackInserter,
             logger = { message, error ->
                 if (error != null) {
                     Log.w(TAG, message, error)
@@ -200,16 +264,24 @@ class VibraTunerApplication : Application() {
                 }
             }
         )
-        createNotificationChannel()
+        refreshNotificationChannel()
         // Часть 3: если предыдущий процесс умер, не вернув системную громкость,
         // восстанавливаем сохранённый исходный уровень при старте приложения.
         // Живой сервисный контроллер создаётся позже и продолжит подъём сам.
         SystemVolumeRecovery.recoverIfPendingInBackground(this)
     }
 
-    private fun createNotificationChannel() {
-        val name = getString(R.string.notification_channel_name)
-        val descriptionText = getString(R.string.notification_channel_desc)
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        AppLocale.applyDefaultLocale(this)
+        refreshNotificationChannel()
+        SoundPlaybackService.refreshNotification()
+    }
+
+    internal fun refreshNotificationChannel() {
+        val localized = AppLocale.localizedContext(this)
+        val name = localized.getString(R.string.notification_channel_name)
+        val descriptionText = localized.getString(R.string.notification_channel_desc)
         // Единственный канал воспроизведения: тихий, без звука, вибрации и бейджа.
         // IMPORTANCE_LOW не показывает heads-up. Поведение канала нельзя изменить
         // после создания, поэтому «тихие» флаги задаются сразу при установке.
@@ -230,6 +302,9 @@ class VibraTunerApplication : Application() {
 
         /** Тег логов приложения (сохранение скачанных треков в библиотеку). */
         private const val TAG = "VibraTunerApplication"
+
+        /** Отсрочка некритичных фоновых проверок после холодного старта. */
+        private const val STARTUP_BACKGROUND_WORK_DELAY_MS = 1_500L
 
         lateinit var instance: VibraTunerApplication
             private set

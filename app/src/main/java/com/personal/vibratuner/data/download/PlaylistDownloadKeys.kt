@@ -35,7 +35,7 @@ object PlaylistDownloadKeys {
 
     /** Скачивается ли этот трек вообще (только https-адреса). */
     fun isDownloadable(trackUri: String): Boolean =
-        TrackDownloadStore.fileNameFor(trackUri) != null
+        TrackDownloadStore.supportsUrl(trackUri)
 
     /** Есть ли в списке треки, которые вообще скачиваются (только https). */
     fun hasDownloadableTracks(trackUris: Collection<String>): Boolean =
@@ -52,11 +52,14 @@ object PlaylistDownloadKeys {
         trackUris: Collection<String>,
         downloadedUris: Set<String>
     ): Boolean {
-        val downloadable = trackUris
-            .map { it.trim() }
-            .filter { isDownloadable(it) }
-            .distinct()
-        return downloadable.isNotEmpty() && downloadable.all { it in downloadedUris }
+        var found = false
+        for (uri in trackUris) {
+            val url = uri.trim()
+            if (!isDownloadable(url)) continue
+            if (url !in downloadedUris) return false
+            found = true
+        }
+        return found
     }
 
     private const val FNV_OFFSET_BASIS = -0x340d631b7bdddcdbL // 0xcbf29ce484222325

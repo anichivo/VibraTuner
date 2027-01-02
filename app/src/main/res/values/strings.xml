@@ -2,7 +2,6 @@
     <string name="app_name">VibraTuner</string>
 
     <!-- Общие элементы диалогов и времени -->
-    <string name="dialog_ok">ОК</string>
     <string name="dialog_cancel">Отмена</string>
     <string name="dialog_done">Готово</string>
     <string name="time_picker_title">Выбор времени</string>
@@ -35,9 +34,6 @@
 
     <!-- Экран Музыка -->
     <string name="music_title">Звуки</string>
-    <string name="music_empty_title">Треки не добавлены</string>
-    <string name="music_empty_desc">Добавьте аудиофайлы или папку с музыкой для воспроизведения</string>
-    <string name="btn_add_audio">Добавить аудио</string>
     <string name="btn_choose_files">Выбрать файлы</string>
     <string name="btn_choose_folder">Выбрать папку целиком</string>
     <string name="action_play">Воспроизвести</string>
@@ -85,21 +81,17 @@
 
     <!-- Экран Настройки -->
     <string name="settings_title">Настройки</string>
-    <string name="settings_percent_format">%1$d%%</string>
     <string name="settings_playback_section">Воспроизведение</string>
     <string name="settings_playback_loop_desc">Воспроизведение плейлиста продолжается по кругу.</string>
 
     <!-- Экран Микрозвуки -->
-    <string name="microsounds_empty_title">Что такое микрозвуки?</string>
-    <string name="microsounds_empty_desc">Это короткие повторяющиеся звуки вместо длинных записей с шумом и тишиной.\n\nВыберите любой звук в качестве микрозвука (как правило - короткий и громкий), настройте желаемое время работы и интервал повтора. Например, это может быть звук шагов или удара, звук уведомлений, гудение или басовая отбивка.\n\nМикрозвуки должны воспроизводиться регулярно в течение дня, ежедневно вмешиваясь в личное пространство шуманоидов, при этом не погружая в долгий шум ни их, ни вас. Для некоторых типов людей важно не количество шума, а его периодичность.\n\nЭффективность микрозвуков повышается со временем, главное - чтобы они работали регулярно и не слишком часто (настройте и не отключайте)</string>
     <string name="microsounds_add_btn">Добавить микрозвук</string>
     <string name="microsounds_edit_title">Редактировать микрозвук</string>
     <string name="microsounds_add_title">Новый микрозвук</string>
-    <string name="microsounds_file_select">Выбрать аудиофайл</string>
     <string name="microsounds_file_selected">Файл: %1$s</string>
     <string name="microsounds_sound_section">Звук</string>
     <string name="microsounds_builtin_unknown">Встроенный звук недоступен — выберите другой</string>
-    <string name="microsounds_gain_label">Усиление микрозвука: %1$d%%</string>
+    <string name="microsounds_gain_label">Громкость микрозвука: %1$d%%</string>
     <string name="microsounds_interval_title">Случайный интервал повтора</string>
     <string name="microsounds_interval_min_label">Мин (мин)</string>
     <string name="microsounds_interval_max_label">Макс (мин)</string>
@@ -115,8 +107,8 @@
     <string name="microsounds_delete">Удалить</string>
     <string name="microsounds_card_long_press_label">Действия с микрозвуком</string>
     <string name="microsound_card_open_settings">Открыть настройки микрозвука</string>
-    <string name="microsounds_card_summary">%1$d–%2$d мин • %3$d%%</string>
-    <string name="microsounds_card_summary_window">%1$d–%2$d мин • %3$d%% • %4$s–%5$s</string>
+    <string name="microsounds_card_summary">%1$d–%2$d мин • %3$s</string>
+    <string name="microsounds_card_summary_window">%1$d–%2$d мин • %3$s • %4$s–%5$s</string>
     <string name="microsounds_save">Сохранить</string>
     <string name="microsounds_cancel">Отмена</string>
     <string name="microsounds_validation_interval">Мин. интервал должен быть > 0 и не превышать макс.</string>
@@ -124,15 +116,34 @@
 
     <!-- Встроенный каталог микрозвуков (имена и категории) -->
     <string name="microsound_builtin_s3_power_on">Включение устройства</string>
-    <string name="microsound_builtin_notification">Уведомление 1</string>
-    <string name="microsound_builtin_notification_2">Уведомление 2</string>
-    <string name="microsound_builtin_notification_3">Уведомление 3</string>
+    <string name="microsound_builtin_ardilla">Ardilla</string>
+    <string name="microsound_builtin_astra">Astra</string>
+    <string name="microsound_builtin_bubbles">Bubbles</string>
+    <string name="microsound_builtin_dong">Dong</string>
+    <string name="microsound_builtin_galaxy">Galaxy</string>
+    <string name="microsound_builtin_marimba">Маримба</string>
+    <string name="microsound_builtin_nokiapower">Nokia Power</string>
+    <string name="microsound_builtin_outlook">Outlook</string>
+    <string name="microsound_builtin_powerranger">Power Ranger</string>
+    <string name="microsound_builtin_vivobullet">Vivo Bullet</string>
+    <string name="microsound_builtin_whippl">Whippl</string>
+    <string name="microsound_builtin_windows">Windows</string>
+    <string name="microsound_builtin_telegram">Telegram</string>
+    <string name="microsound_builtin_notification">Уведомление</string>
+    <string name="microsound_builtin_notification_2">Notification</string>
+    <string name="microsound_builtin_notification_3">Hello</string>
     <string name="microsound_builtin_bluetooth_connected">Bluetooth подключён</string>
+    <string name="microsound_builtin_iphone_ringtone">Рингтон iPhone</string>
+    <string name="microsound_builtin_phone_vibration">Вибрация телефона</string>
+    <string name="microsound_builtin_short_triple_vibration">Короткая тройная вибрация</string>
     <string name="microsound_builtin_doorbell">Дверной звонок</string>
     <string name="microsound_builtin_door_slam">Удар дверью</string>
     <string name="microsound_builtin_furniture_move">Передвижение мебели</string>
     <string name="microsound_builtin_item_fall">Падение предмета</string>
     <string name="microsound_builtin_smoke_detector">Датчик дыма</string>
+    <string name="microsound_builtin_desk_alarm_clock">Настольный будильник</string>
+    <string name="microsound_builtin_glass_knock">Стук по стеклу</string>
+    <string name="microsound_builtin_knocks_15s">Удары 15 секунд</string>
     <string name="microsound_builtin_perforator_1">Перфоратор 1</string>
     <string name="microsound_builtin_perforator_2">Перфоратор 2</string>
     <string name="microsound_builtin_yandex_speaker_activation">Активация Яндекс колонки</string>
@@ -155,8 +166,8 @@
     <string name="pinned_microsound_sound_desc">Выберите встроенный звук или свой файл. Фейк-включение играет этот же звук.</string>
     <string name="pinned_microsound_sound_none">Не выбран</string>
     <string name="pinned_microsound_gain">Громкость: %1$d%%</string>
-    <string name="pinned_microsound_summary">%1$d%% • %2$s</string>
-    <string name="pinned_microsound_summary_window">%1$d%% • %2$s–%3$s • %4$s</string>
+    <string name="pinned_microsound_summary">%1$s • %2$s</string>
+    <string name="pinned_microsound_summary_window">%1$s • %2$s–%3$s • %4$s</string>
 
     <!-- Фейк-включение колонки -->
     <string name="pinned_fake_title">Фейк-включение колонки</string>
@@ -171,8 +182,8 @@
     <string name="schedule_empty_desc">Больше никаких ручных включений - приложение будет само включать выбранные композиции или плейлист, согласно заданному расписанию</string>
     <string name="schedule_add_alarm">Добавить сеанс</string>
     <string name="schedule_edit_alarm">Редактировать сеанс</string>
-    <string name="schedule_time_label">Время</string>
-    <string name="schedule_duration_label">Длительность терапии</string>
+    <string name="schedule_time_label">Начало</string>
+    <string name="schedule_duration_label">Длительность</string>
     <string name="schedule_duration_hint">От 1 минуты до 24 часов</string>
     <string name="schedule_duration_value_content_desc">Длительность сигнала: %1$s</string>
     <string name="duration_value_minutes">%1$d мин</string>
@@ -213,17 +224,28 @@
     <string name="schedule_all_library">Вся библиотека</string>
     <string name="schedule_track_picker_title">Выберите мелодию</string>
     <string name="schedule_track_picker_empty">В библиотеке нет треков — будет играть вся библиотека</string>
-    <string name="sound_picker_import">Добавить</string>
+    <string name="sound_picker_import">Добавить с устройства</string>
     <string name="sound_picker_save">Сохранить</string>
     <string name="sound_picker_cancel">Отмена</string>
     <string name="sound_picker_selected">Выбрано</string>
     <string name="sound_picker_preview_play">Прослушать</string>
     <string name="sound_picker_preview_pause">Остановить прослушивание</string>
+    <string name="speaker_picker_title">Звук включения колонки</string>
     <string name="microsound_picker_title">Выберите звук</string>
     <string name="microsound_picker_empty">Звуков нет</string>
-    <string name="microsound_picker_custom_title">Свой файл</string>
+    <string name="scheduled_volume">Громкость</string>
+    <string name="scheduled_android">От громкости Android</string>
+    <string name="scheduled_percent">%1$d%%</string>
+    <string name="scheduled_level">От максимума</string>
+    <string name="scheduled_mode_switch">Изменять системную громкость</string>
+    <string name="scheduled_mode_desc">Переключите при проблемах со звуком — например, если звуки не играют, или играют слишком громко или слабо.</string>
+    <string name="scheduled_volume_hint">На время воспроизведения приложение изменит громкость Android до выбранной отметки, затем вернёт прежний уровень.</string>
+    <string name="scheduled_android_hint">Чем тише телефон, тем тише звук. Громкость Android не изменится.</string>
+    <string name="scheduled_confirm_title">Считать от громкости Android?</string>
+    <string name="scheduled_volume_confirm" formatted="false">Для всех сеансов и микрозвуков громкость будет зависеть от уровня мультимедиа в Android.\n\nНапример, в Android стоит 40 %. Если выбрать в приложении 100 %, звук останется на уровне 40 %. Если выбрать 50 %, плеер уменьшит его вдвое.\n\nЕсли громкость мультимедиа на нуле, звука не будет.</string>
+    <string name="scheduled_volume_enable">Переключить</string>
     <string name="schedule_alarm_gain_label">Громкость сеанса: %1$d%%</string>
-    <string name="schedule_alarm_gain_desc">Громкость сеанса задаёт уровень сигнала и микрозвуков сеанса. Усиление эквалайзера добавляется отдельно, системная громкость может временно подниматься.</string>
+    <string name="schedule_alarm_gain_desc">Временно меняет громкость Android до выбранного процента от максимума.</string>
     <string name="day_mon">Пн</string>
     <string name="day_tue">Вт</string>
     <string name="day_wed">Ср</string>
@@ -235,23 +257,119 @@
     <!-- Плейлисты -->
     <string name="music_tab_library">Моя коллекция</string>
     <string name="music_tab_catalog">Каталог</string>
+    <string name="music_tab_generator">Генератор</string>
+    <string name="playlist_generated_name">Созданные треки</string>
+    <string name="generator_edit">Открыть в генераторе</string>
+    <string name="generator_settings">Редактор</string>
+    <string name="generator_sound">Тип звука</string>
+    <string name="generator_presets">Пресеты</string>
+    <string name="generator_listen">Слушать</string>
+    <string name="generator_stop">Стоп</string>
+    <string name="generator_pulse">Пульс</string>
+    <string name="generator_deep">Глубина</string>
+    <string name="generator_rush">Разгон</string>
+    <string name="generator_chaos">Хаос</string>
+    <string name="generator_drone">Гул</string>
+    <string name="generator_tone">Тон</string>
+    <string name="generator_shuffle">Случайно</string>
+    <string name="generator_shuffle_tile">Случайно</string>
+    <string name="generator_settings_tile">Редактор</string>
+    <string name="generator_randomized">Новый трек готов</string>
+    <string name="generator_percent">%1$d%%</string>
+    <string name="generator_open_slider">Открыть ползунок</string>
+    <string name="generator_motion">Перепады тона</string>
+    <string name="generator_fixed">Выкл.</string>
+    <string name="generator_semitones">±%1$d</string>
+    <string name="generator_recording">Сохранение трека</string>
+    <string name="generator_groove">Бит</string>
+    <string name="generator_groove_name">Бит %1$d уд/мин</string>
+    <string name="generator_min_gap">Интервал от</string>
+    <string name="generator_max_gap">Интервал до</string>
+    <string name="generator_ms">%1$d мс</string>
+    <string name="generator_length">Длина удара</string>
+    <string name="generator_variety">Разнообразие</string>
+    <string name="generator_drums">Барабаны</string>
+    <string name="generator_low">Низкий тон</string>
+    <string name="generator_high">Высокий тон</string>
+    <string name="generator_sub">Сабвуфер</string>
+    <string name="generator_noise">Белый шум</string>
+    <string name="generator_frequency">Частота</string>
+    <string name="generator_less">%1$s, уменьшить</string>
+    <string name="generator_more">%1$s, увеличить</string>
+    <string name="generator_hz">%1$d Гц</string>
+    <string name="generator_rhythm">Ритм</string>
+    <string name="generator_continuous">Непрерывный</string>
+    <string name="generator_beats">Пульсация</string>
+    <string name="generator_hits">Удары</string>
+    <string name="generator_random">Случайный</string>
+    <string name="generator_tempo">Темп</string>
+    <string name="generator_bpm">%1$d уд/мин</string>
+    <string name="generator_tone_name">%1$s %2$s</string>
+    <string name="generator_rhythm_name">%1$s · %2$s</string>
+    <string name="generator_random_name">Удары %1$d–%2$d мс</string>
+    <string name="generator_save">Сохранить трек</string>
+    <string name="generator_save_changes">Сохранить изменения</string>
+    <string name="generator_save_as_new">Сохранить как новый</string>
+    <string name="generator_editing_card_title">Редактирование трека</string>
+    <string name="generator_editing_banner_title">Режим редактирования</string>
+    <string name="generator_editing_exit">Выйти</string>
+    <string name="generator_editing_exit_menu">Выйти из редактирования</string>
+    <string name="generator_menu_edit">Редактировать</string>
+    <string name="generator_saved_tracks_empty">Сохранённые треки появятся здесь</string>
+    <string name="generator_track_selected">Редактируется</string>
+    <string name="generator_saved">Трек сохранён в «Созданные треки»</string>
+    <string name="generator_updated">Изменения трека сохранены</string>
+    <string name="generator_save_failed">Не удалось сохранить трек</string>
+    <string name="generator_delete_message">«%1$s» будет удалён из приложения.</string>
+    <!-- Относительная дата создания трека генератора -->
+    <string name="relative_time_just_now">сейчас</string>
+    <string name="relative_time_one_minute_ago">минуту назад</string>
+    <plurals name="relative_time_minutes_ago">
+        <item quantity="one">%d минуту назад</item>
+        <item quantity="few">%d минуты назад</item>
+        <item quantity="many">%d минут назад</item>
+        <item quantity="other">%d мин назад</item>
+    </plurals>
+    <string name="relative_time_one_hour_ago">час назад</string>
+    <plurals name="relative_time_hours_ago">
+        <item quantity="one">%d час назад</item>
+        <item quantity="few">%d часа назад</item>
+        <item quantity="many">%d часов назад</item>
+        <item quantity="other">%d ч назад</item>
+    </plurals>
+    <string name="relative_time_today_at">сегодня %1$s</string>
+    <string name="relative_time_yesterday_at">вчера %1$s</string>
+    <string name="relative_time_date_at">%1$d %2$s %3$s</string>
+    <string name="relative_time_date_with_year">%1$d %2$s %3$d</string>
+    <string-array name="relative_time_months_short">
+        <item>янв</item>
+        <item>фев</item>
+        <item>мар</item>
+        <item>апр</item>
+        <item>мая</item>
+        <item>июн</item>
+        <item>июл</item>
+        <item>авг</item>
+        <item>сен</item>
+        <item>окт</item>
+        <item>ноя</item>
+        <item>дек</item>
+    </string-array>
     <string name="library_playlists_title">Плейлисты</string>
     <!-- Stage 3: раздел «Треки» в «Моей коллекции» — заголовок, добавление и фильтры -->
     <string name="library_tracks_title">Треки</string>
     <string name="library_files_add">+ Добавить</string>
     <string name="library_filter_all">Все</string>
     <string name="library_filter_downloaded">Скачанные</string>
-    <string name="library_filter_imported">Импортированные</string>
+    <string name="library_filter_imported">С устройства</string>
     <string name="library_filter_downloaded_hint">Здесь только треки, скачанные отдельно из каталога.</string>
     <string name="library_tracks_empty_all">Треков пока нет. Добавьте файлы с устройства или скачайте трек из каталога.</string>
     <string name="library_tracks_empty_downloaded">Скачанных треков пока нет. Скачайте трек из каталога.</string>
-    <string name="library_tracks_empty_imported">Импортированных треков нет. Нажмите «+ Добавить».</string>
+    <string name="library_tracks_empty_imported">Треков с устройства пока нет. Нажмите «+ Добавить».</string>
     <string name="track_source_downloaded">Скачан из каталога</string>
     <string name="track_source_imported">Импортирован с устройства</string>
-    <string name="playlists_section_title">Мои плейлисты</string>
     <string name="playlist_summary_format">%1$s • %2$s</string>
     <string name="playlist_favorites_name">Любимое</string>
-    <string name="playlist_create_action">Создать плейлист</string>
     <string name="playlist_create_confirm">Создать</string>
     <string name="playlist_create_title">Новый плейлист</string>
     <string name="playlist_rename_title">Переименовать плейлист</string>
@@ -259,8 +377,6 @@
     <string name="playlist_delete_action">Удалить</string>
     <string name="playlist_name_label">Название</string>
     <string name="playlist_name_error_empty">Введите название</string>
-    <string name="playlists_empty_title">Плейлистов пока нет</string>
-    <string name="playlists_empty_desc">Создайте плейлист и добавьте в него треки из «Моей коллекции»</string>
     <string name="playlist_delete_title">Удалить плейлист?</string>
     <string name="playlist_delete_message">«%1$s» будет удалён. Треки останутся в библиотеке.</string>
     <string name="playlist_delete_message_alarms">«%1$s» будет удалён. Треки останутся в библиотеке.\n\nПлейлист используют сеансы: они будут пропускаться, пока вы не выберете другой источник.</string>
@@ -270,11 +386,12 @@
     <string name="playlist_removed_snackbar">Трек убран из плейлиста</string>
     <string name="playlist_deleted_snackbar">Плейлист удалён</string>
     <!-- Скачивание треков плейлиста: индикатор в карусели и кнопка на экране плейлиста -->
-    <string name="playlist_download_in_progress">Скачивается в Download/VibraTuner</string>
+    <string name="playlist_download_in_progress">Скачивается в папку приложения</string>
     <string name="playlist_download_progress">Скачивание: %1$d%%</string>
-    <string name="playlist_download_done">Скачано в Download/VibraTuner</string>
+    <string name="playlist_download_done">Скачано в папку приложения</string>
     <!-- Ручное скачивание на экране плейлиста (локального или «От автора») -->
-    <string name="playlist_download_action">Скачать</string>
+    <string name="playlist_download_action">Скачать на устройство</string>
+    <string name="playlist_download_offline_hint">Без скачивания плейлист проигрывается онлайн (нужен интернет). Чтобы слушать без интернета, скачайте плейлист или отдельный трек.</string>
     <string name="playlist_download_cancel_action">Отменить загрузку</string>
     <string name="playlist_downloading_progress">Скачивается… %1$d%%</string>
     <!-- Part 3: удаление скачанных приложением файлов (один трек и весь плейлист) -->
@@ -333,16 +450,58 @@
     <string name="author_description_collapse">Свернуть</string>
 
     <!-- Экран Настройки (Дополнения) -->
-    <string name="settings_ramp_section">Нарастание громкости</string>
+    <string name="settings_ramp_section">Громкость</string>
     <string name="settings_ramp_duration">Длительность нарастания</string>
     <string name="settings_ramp_desc">Плавное увеличение громкости нужно для вашего комфорта - чтобы не вздрагивать, когда ваш вибродинамик включается по расписанию.</string>
     <string name="settings_ramp_disabled">Без нарастания</string>
+    <string name="settings_seconds_format">%1$d с</string>
 
     <string name="settings_choppy_section">Прерывистая музыка</string>
     <string name="settings_choppy_enable">Включить прерывистую музыку</string>
-    <string name="settings_choppy_play_interval">Интервал музыки X (мин)</string>
-    <string name="settings_choppy_pause_interval">Пауза Y (мин)</string>
+    <string name="settings_choppy_play_interval">Интервал музыки (мин)</string>
+    <string name="settings_choppy_pause_interval">Пауза (мин)</string>
     <string name="settings_choppy_desc">Каждые %1$d мин музыка внезапно прерывается на %2$d мин, затем продолжается с той же позиции.</string>
+
+    <string name="settings_storage_section">Память</string>
+    <string name="settings_storage_btn">Управление памятью</string>
+    <string name="settings_storage_desc">Плагин YouTube, скачанные плейлисты, треки и кеш</string>
+
+    <string name="storage_title">Память</string>
+    <string name="storage_total_label">Занято на устройстве</string>
+    <string name="storage_loading">Подсчёт занятого места…</string>
+    <string name="storage_empty">Скачанных данных пока нет</string>
+    <string name="storage_plugin_section">Плагин YouTube</string>
+    <string name="storage_plugin_installed">Установлен · %1$s</string>
+    <string name="storage_plugin_installed_unknown">Установлен</string>
+    <string name="storage_plugin_missing">Не установлен</string>
+    <string name="storage_plugin_note">Размер APK и библиотек плагина; данные движка управляются системой</string>
+    <string name="storage_playlists_section">Скачанные плейлисты</string>
+    <string name="storage_playlists_empty">Скачанных плейлистов нет</string>
+    <string name="storage_playlist_meta">%1$s · %2$s</string>
+    <string name="storage_delete_playlist_title">Удалить скачанные файлы?</string>
+    <string name="storage_delete_playlist_message">Файлы плейлиста «%1$s» (%2$s) будут удалены с устройства. Плейлист останется в коллекции и будет проигрываться онлайн.</string>
+    <string name="storage_delete_all_playlists">Удалить все файлы плейлистов</string>
+    <string name="storage_delete_all_playlists_message">Все скачанные файлы плейлистов (%1$s) будут удалены с устройства. Плейлисты останутся и будут проигрываться онлайн.</string>
+    <string name="storage_tracks_section">Скачанные треки</string>
+    <string name="storage_tracks_empty">Отдельных скачанных треков нет</string>
+    <string name="storage_other_downloads">Прочие скачанные файлы</string>
+    <string name="storage_delete_track_title">Удалить файл трека?</string>
+    <string name="storage_delete_track_message">Скачанный файл «%1$s» (%2$s) будет удалён с устройства. Трек останется в коллекции и будет проигрываться онлайн.</string>
+    <string name="storage_delete_all_tracks">Удалить все файлы треков</string>
+    <string name="storage_delete_all_tracks_message">Все скачанные файлы отдельных треков (%1$s) будут удалены с устройства.</string>
+    <string name="storage_youtube_section">Треки с YouTube</string>
+    <string name="storage_youtube_empty">Скачанных треков с YouTube нет</string>
+    <string name="storage_other_youtube_files">Прочие аудиофайлы YouTube</string>
+    <string name="storage_delete_youtube_title">Удалить трек с YouTube?</string>
+    <string name="storage_delete_youtube_message">Аудиофайл «%1$s» (%2$s) будет удалён с устройства и из коллекции.</string>
+    <string name="storage_delete_all_youtube">Удалить все треки с YouTube</string>
+    <string name="storage_delete_all_youtube_message">Все скачанные треки с YouTube (%1$s) будут удалены с устройства и из коллекции.</string>
+    <string name="storage_cache_section">Кеш приложения</string>
+    <string name="storage_cache_desc">Иконки плейлистов и временные файлы</string>
+    <string name="storage_cache_clear">Очистить кеш</string>
+    <string name="storage_cache_cleared_snackbar">Кеш очищен</string>
+    <string name="storage_deleted_snackbar">Файлы удалены</string>
+    <string name="storage_delete_item_cd">Удалить «%1$s»</string>
 
     <string name="settings_reliability_section">Надёжность</string>
     <string name="settings_reliability_btn">Проверка надёжности в фоне</string>
@@ -355,6 +514,12 @@
     <!-- Строка блока «О приложении»; %1$s — tag_name последнего релиза -->
     <string name="settings_update_available_format">Доступна новая версия: %1$s</string>
     <string name="settings_update_download_action">Перейти к загрузке</string>
+
+    <string name="settings_language_section">Язык</string>
+    <string name="settings_language_desc">По умолчанию зависит от языка системы</string>
+    <string name="settings_language_system">Системный</string>
+    <string name="settings_language_russian" translatable="false">Русский</string>
+    <string name="settings_language_english" translatable="false">English</string>
 
     <!-- Экран Надёжность -->
     <string name="reliability_title">Надёжность работы</string>
@@ -370,7 +535,10 @@
     <string name="reliability_notifications_not_needed">Не требуется</string>
     <string name="reliability_notifications_granted">Выдано</string>
     <string name="reliability_notifications_denied">Не выдано</string>
-    <string name="reliability_notifications_desc_android12">На Android 12 отдельное разрешение не требуется.</string>
+    <string name="reliability_notifications_blocked">Отключены</string>
+    <string name="reliability_notifications_unknown">Неизвестно</string>
+    <string name="reliability_notifications_desc_check">Проверьте в настройках системы, разрешены ли уведомления приложения и включён ли канал воспроизведения.</string>
+    <string name="reliability_notifications_desc_android12">На этой версии Android отдельное разрешение не требуется.</string>
     <string name="reliability_notifications_desc_granted">Уведомление с текущим звуком и кнопкой «Остановить» доступно в шторке.</string>
     <string name="reliability_notifications_desc_denied">Без разрешения уведомление о текущем звуке не появится; воспроизведение продолжает работать.</string>
     <string name="reliability_btn_open_settings">Открыть настройки</string>
@@ -412,7 +580,6 @@
 
     <!-- Дополнительные строковые ресурсы интерфейса -->
     <string name="microsounds_default_filename">Аудиофайл</string>
-    <string name="schedule_validation_error">Длительность сигнала должна быть от 1 минуты до 24 часов</string>
     <string name="schedule_weekdays">Будни</string>
     <string name="schedule_weekends">Выходные</string>
 
@@ -421,8 +588,8 @@
     <string name="equalizer_title">Эквалайзер</string>
     <string name="equalizer_value_db">дБ</string>
     <string name="equalizer_header_title">Обработка звука</string>
-    <string name="equalizer_status_on">Включён: обработка применяется ко всем звукам приложения</string>
-    <string name="equalizer_status_off">Выключен: звук воспроизводится без обработки</string>
+    <string name="equalizer_status_on">Эффекты применяются к музыке и трекам</string>
+    <string name="equalizer_status_off">Эффекты выключены</string>
     <string name="equalizer_switch_description">Эквалайзер</string>
     <string name="equalizer_switch_state_on">Включён</string>
     <string name="equalizer_switch_state_off">Выключен</string>
@@ -430,21 +597,87 @@
     <string name="equalizer_preset_neutral">Нейтрально</string>
     <string name="equalizer_preset_bass">Басы</string>
     <string name="equalizer_preset_treble">Высокие</string>
-    <string name="equalizer_preset_loud">Громко</string>
+    <string name="equalizer_preset_echo">Эхо</string>
 
     <string name="equalizer_bass_title">Басы</string>
     <string name="equalizer_bass_hint">Поднимает или срезает низкие частоты</string>
     <string name="equalizer_treble_title">Высокие частоты</string>
     <string name="equalizer_treble_hint">Поднимает или срезает высокие частоты</string>
     <string name="equalizer_overboost_title">Усиление громкости</string>
-    <string name="equalizer_overboost_hint">Дополнительное усиление всех звуков, на больших значениях возможны искажения</string>
+    <string name="equalizer_overboost_hint">При сильном усилении возможны искажения</string>
     <string name="equalizer_speed_title">Скорость</string>
-    <string name="equalizer_speed_hint">Меняет скорость и тон воспроизведения</string>
+    <string name="equalizer_speed_hint">Меняет скорость и высоту тона</string>
+    <string name="equalizer_echo_title">Эхо</string>
+    <string name="equalizer_echo_hint">Задержка повтора. 0 мс — без эха</string>
+    <string name="equalizer_echo_on">Включено</string>
+    <string name="equalizer_echo_off">Выкл.</string>
+    <string name="equalizer_echo_delay">Задержка</string>
+    <string name="equalizer_value_ms">мс</string>
     <string name="equalizer_reset_description">Сбросить: %1$s</string>
+    <string name="sleep_timer_title">Таймер выключения</string>
+    <string name="sleep_timer_custom">Своё время</string>
+    <string name="sleep_timer_duration">Длительность воспроизведения</string>
+    <string name="sleep_timer_duration_description">Длительность воспроизведения: %1$s</string>
+    <string name="sleep_timer_remaining">Музыка остановится через %1$s</string>
+    <string name="sleep_timer_prompt">Через сколько остановить музыку?</string>
+    <string name="sleep_timer_off">Отключить таймер</string>
+    <string name="bluetooth_section">Bluetooth</string>
+    <string name="bluetooth_switch">Только с выбранной колонкой</string>
+    <string name="bluetooth_description">Сеансы и микрозвуки запускаются только при подключении к выбранной колонке по Bluetooth. Уходя из дома, просто отключитесь от неё. Останавливать расписание не нужно.\n\nЕсли выключить эту настройку, без колонки звук может пойти через динамик телефона. Вручную запускать звуки можно всегда.</string>
+    <string name="bluetooth_offer_title">Запускать звуки только с колонкой?</string>
+    <string name="bluetooth_offer_body">Когда вы уйдёте из дома, музыка по расписанию может заиграть через динамик телефона. Выберите свой вибродинамик или введите его имя. Без связи с ним по Bluetooth сеансы и микрозвуки будут пропускаться.</string>
+    <string name="bluetooth_offer_enable">Включить</string>
+    <string name="bluetooth_name">Название устройства</string>
+    <string name="bluetooth_connected">Подключено к «%1$s»</string>
+    <string name="bluetooth_missing">Расписание приостановлено. Подключите «%1$s» по Bluetooth.</string>
+    <string name="bluetooth_empty">Укажите название устройства.</string>
+    <string name="bluetooth_missed">Звук по расписанию пропущен. Не было связи с «%1$s» по Bluetooth.</string>
+    <string name="bluetooth_missed_empty">Звук пропущен. Укажите Bluetooth-устройство в настройках.</string>
 
-    <string name="equalizer_system_volume_title">Максимальная системная громкость</string>
-    <string name="equalizer_system_volume_hint">Включите, если эквалайзер не повышает громкость или не работает на вашем устройстве. Осторожно: включится максимальная громкость</string>
-    <string name="equalizer_system_volume_description">Максимальная системная громкость</string>
-    <string name="equalizer_system_volume_state_on">Включена</string>
-    <string name="equalizer_system_volume_state_off">Выключена</string>
+    <string name="youtube_section">Загрузка с YouTube (бета)</string>
+    <string name="youtube_download_plugin">Скачать плагин</string>
+    <string name="youtube_install">Отдельный плагин позволяет скачивать аудиодорожки с YouTube по ссылке прямо в «Мою коллекцию». Нажмите «Скачать плагин», установите VibraTuner-YouTube.apk с GitHub и включите его здесь.</string>
+    <string name="youtube_incompatible">Версия или подпись плагина не подходит. Установите оба APK из одного релиза.</string>
+    <string name="youtube_manage_plugin">Удалить плагин</string>
+    <string name="youtube_enabled">Включить плагин</string>
+    <string name="youtube_description">Плагин позволяет скачивать аудиодорожки с YouTube по ссылке прямо в «Мою коллекцию». Чтобы загрузить трек, нажмите «+ Добавить» на вкладке «Моя коллекция».</string>
+    <string name="youtube_plugin_required_install">Чтобы скачивать с YouTube, скачайте и установите плагин в «Настройках»</string>
+    <string name="youtube_plugin_required_enable">Чтобы скачивать с YouTube, включите плагин в «Настройках»</string>
+    <string name="youtube_initializing">Подготовка движка…</string>
+    <string name="youtube_ready">Готово · yt-dlp %1$s</string>
+    <string name="youtube_updating">Обновление yt-dlp %1$s…</string>
+    <string name="youtube_updated">Движок обновлён · yt-dlp %1$s</string>
+    <string name="youtube_current">Установлена последняя версия yt-dlp %1$s</string>
+    <string name="youtube_update">Обновить yt-dlp</string>
+    <string name="youtube_init_error">Не удалось запустить движок. Повторите попытку.</string>
+    <string name="youtube_update_error">Не удалось обновить yt-dlp %1$s. Проверьте соединение и повторите попытку.</string>
+    <string name="library_filter_youtube">Скачано с YouTube</string>
+    <string name="library_tracks_empty_youtube">Треков с YouTube пока нет.</string>
+    <string name="youtube_add">Скачать с YouTube</string>
+    <string name="youtube_audio_only">Скачается только звук · Бета</string>
+    <string name="youtube_link">Ссылка на видео</string>
+    <string name="youtube_inspect">Получить сведения</string>
+    <string name="youtube_loading">Получаем сведения о видео…</string>
+    <string name="youtube_preparing">Подготовка аудиопотока…</string>
+    <string name="youtube_background">Загрузка с YouTube · %1$s</string>
+    <string name="youtube_background_error">Ошибка загрузки с YouTube · Подробнее</string>
+    <string name="youtube_background_done">Трек с YouTube в коллекции · Готово</string>
+    <string name="youtube_duration">Длительность</string>
+    <string name="youtube_long">Выберите фрагмент ползунком или оставьте всю запись.</string>
+    <string name="youtube_range">%1$s – %2$s</string>
+    <string name="youtube_selection">Выбрано</string>
+    <string name="youtube_clip_title">%1$s (%2$s–%3$s)</string>
+    <string name="youtube_estimate">%1$s · %2$s</string>
+    <string name="youtube_percent">%1$d%%</string>
+    <string name="youtube_under_one">&lt;1%</string>
+    <string name="youtube_progress">%1$s · %2$s из %3$s</string>
+    <string name="youtube_eta">Осталось примерно %1$s</string>
+    <string name="youtube_saved">Трек добавлен в «Мою коллекцию»</string>
+    <string name="youtube_duplicate">Этот трек уже есть в коллекции</string>
+    <string name="youtube_invalid_url">Вставьте ссылку на одно видео YouTube.</string>
+    <string name="youtube_connection">Нет соединения с YouTube. Проверьте сеть и повторите попытку.</string>
+    <string name="youtube_incomplete">Аудио загрузилось не полностью. Проверьте соединение и повторите попытку.</string>
+    <string name="youtube_extractor">Не удалось получить аудио с YouTube.</string>
+    <string name="youtube_storage">Не удалось сохранить трек. Проверьте свободное место.</string>
+    <string name="youtube_failed">Не удалось загрузить аудио. Проверьте доступность видео и повторите попытку.</string>
 </resources>

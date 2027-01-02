@@ -1,6 +1,7 @@
 package com.personal.vibratuner.audio.volume
 
 import com.personal.vibratuner.audio.eq.EqualizerSettings
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -11,11 +12,11 @@ import org.junit.Test
  * JVM-тесты state machine [SystemVolumeController] с фейковыми backend/store
  * и виртуальным временем. Robolectric и новые библиотеки не используются.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class SystemVolumeControllerTest {
 
-    private val settingsOn = EqualizerSettings(enabled = true, boostSystemVolume = true)
-    private val settingsEqualizerOff = EqualizerSettings(enabled = false, boostSystemVolume = true)
-    private val settingsSystemVolumeOff = EqualizerSettings(enabled = true, boostSystemVolume = false)
+    private val settingsOn = EqualizerSettings(enabled = true, scheduledFromMax = true)
+    private val settingsScheduledOff = EqualizerSettings(enabled = true, scheduledFromMax = false)
 
     // ------------------------------------------------------------------
     // Фейки
@@ -26,6 +27,9 @@ class SystemVolumeControllerTest {
         private val maxVolumes: MutableMap<Int, Int> = mutableMapOf()
     ) : VolumeBackend {
         val setCalls = mutableListOf<Pair<Int, Int>>()
+        var ignoreNextWrite = false
+        var ignoreRemainingWrites = 0
+        var coarseStep: Int? = null
         var throwOnGet = false
         var throwOnMax = false
         var throwOnSet = false
@@ -45,7 +49,15 @@ class SystemVolumeControllerTest {
             if (throwOnSet) throw SecurityException("setVolume failed")
             onSet?.invoke(stream, index)
             setCalls += stream to index
-            volumes[stream] = index
+            when {
+                ignoreNextWrite -> ignoreNextWrite = false
+                ignoreRemainingWrites > 0 -> ignoreRemainingWrites--
+                coarseStep != null -> {
+                    val step = coarseStep!!
+                    volumes[stream] = ((index + step / 2) / step) * step
+                }
+                else -> volumes[stream] = index
+            }
         }
     }
 
@@ -81,8 +93,6 @@ class SystemVolumeControllerTest {
         backupStore = store,
         streams = streams,
         scope = this,
-        graceMs = SystemVolumeController.RESTORE_GRACE_MS,
-        timeSource = TimeSource { testScheduler.currentTime }
     )
 
     // ------------------------------------------------------------------
@@ -90,12 +100,81 @@ class SystemVolumeControllerTest {
     // ------------------------------------------------------------------
 
     @Test
-    fun equalizerOff_doesNotTouchSystemVolume() = runTest {
+    fun levelsFollowSourceAndRestoreOriginalWithoutPausing() = runTest {
+        val backend = FakeVolumeBackend(mutableMapOf(3 to 4), mutableMapOf(3 to 15))
+        val store = FakeBackupStore()
+        val controller = newController(backend, store, setOf(3))
+        for ((target, index) in listOf(1f to 15, 0.5f to 8, 0.2f to 3, 0.5f to 8, 0f to 0)) {
+            controller.update(settingsOn, true, target)
+            testScheduler.runCurrent()
+            assertEquals(index, backend.getVolume(3))
+            assertEquals(VolumeBackupEntry(4, index), store.saved[3])
+        }
+        controller.update(settingsOn, false)
+        testScheduler.runCurrent()
+        assertEquals(4, backend.getVolume(3))
+        assertTrue(store.saved.isEmpty())
+    }
+
+    @Test
+    fun scheduledVolumeNeedsPermissionAndHonorsUserChanges() = runTest {
+        val backend = FakeVolumeBackend(mutableMapOf(3 to 9), mutableMapOf(3 to 15))
+        val store = FakeBackupStore()
+        val controller = newController(backend, store, setOf(3))
+        controller.update(settingsOn.copy(scheduledFromMax = false), true, 0.5f)
+        testScheduler.runCurrent()
+        assertTrue(backend.setCalls.isEmpty())
+        controller.update(settingsOn, true, 0.5f)
+        testScheduler.runCurrent()
+        assertEquals(8, backend.getVolume(3))
+        backend.volumes[3] = 2
+        controller.update(settingsOn, false)
+        testScheduler.runCurrent()
+        assertEquals(2, backend.getVolume(3))
+        assertTrue(store.saved.isEmpty())
+    }
+
+    @Test
+    fun recoveryDuringSwitchFromSessionToMicrosound() = runTest {
+        for (interruptedAt in listOf(12, 3, 0, 7)) {
+            val backend = FakeVolumeBackend(mutableMapOf(3 to interruptedAt))
+            val store = FakeBackupStore(mapOf(3 to VolumeBackupEntry(5, 3, previousTarget = 12)))
+            newController(backend, store, emptySet()).recoverIfPending()
+            val expected = if (interruptedAt == 12 || interruptedAt == 3) 5 else interruptedAt
+            assertEquals(expected, backend.getVolume(3))
+            assertTrue(store.saved.isEmpty())
+        }
+    }
+
+    @Test
+    fun stopDuringRetargetDoesNotApplyStaleLevel() = runTest {
+        val backend = FakeVolumeBackend(mutableMapOf(3 to 3), mutableMapOf(3 to 15))
+        val store = object : VolumeBackupStore {
+            var entries = emptyMap<Int, VolumeBackupEntry>()
+            override suspend fun load() = entries
+            override suspend fun save(entries: Map<Int, VolumeBackupEntry>) {
+                kotlinx.coroutines.delay(20)
+                this.entries = entries
+            }
+        }
+        val controller = newController(backend, store, setOf(3))
+        controller.update(settingsOn, true, 0.8f)
+        testScheduler.advanceUntilIdle()
+        controller.update(settingsOn, true, 0.5f)
+        testScheduler.runCurrent()
+        controller.restoreImmediately()
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(3 to 12, 3 to 3), backend.setCalls)
+        assertTrue(store.entries.isEmpty())
+    }
+
+    @Test
+    fun manualPlayback_neverTouchesSystemVolume() = runTest {
         val backend = FakeVolumeBackend(mutableMapOf(3 to 5), mutableMapOf(3 to 15))
         val store = FakeBackupStore()
         val controller = newController(backend, store, setOf(3))
 
-        controller.update(EqualizerSettings.DEFAULT, appIsAudible = true)
+        controller.update(settingsOn, appIsAudible = true, scheduledLevel = null)
         testScheduler.runCurrent()
 
         assertEquals(5, backend.getVolume(3))
@@ -104,156 +183,156 @@ class SystemVolumeControllerTest {
     }
 
     @Test
-    fun onlyBoostSystemVolumeOff_doesNotBoostEvenIfEqualizerOn() = runTest {
+    fun scheduledFromMaxOff_doesNotTouchSystemVolume() = runTest {
         val backend = FakeVolumeBackend(mutableMapOf(3 to 5), mutableMapOf(3 to 15))
         val store = FakeBackupStore()
         val controller = newController(backend, store, setOf(3))
 
-        controller.update(settingsSystemVolumeOff, appIsAudible = true)
+        controller.update(settingsScheduledOff, appIsAudible = true, scheduledLevel = 0.8f)
         testScheduler.runCurrent()
 
         assertEquals(5, backend.getVolume(3))
-        assertTrue("Подъём выключен — громкость не меняется", backend.setCalls.isEmpty())
+        assertTrue(backend.setCalls.isEmpty())
         assertTrue(store.saved.isEmpty())
     }
 
     @Test
-    fun equalizerOnButNoSound_doesNotBoost() = runTest {
+    fun scheduledEnabledButNoSound_doesNotBoost() = runTest {
         val backend = FakeVolumeBackend(mutableMapOf(3 to 5), mutableMapOf(3 to 15))
         val store = FakeBackupStore()
         val controller = newController(backend, store, setOf(3))
 
-        controller.update(settingsOn, appIsAudible = false)
+        controller.update(settingsOn, appIsAudible = false, scheduledLevel = 0.8f)
         testScheduler.runCurrent()
 
         assertTrue(backend.setCalls.isEmpty())
     }
 
     // ------------------------------------------------------------------
-    // Подъём и grace-восстановление
-    // ------------------------------------------------------------------
-
+    // Повтор записи после запуска аудиовыхода
     @Test
-    fun boostThenGraceRestore() = runTest {
-        val backend = FakeVolumeBackend(mutableMapOf(3 to 5), mutableMapOf(3 to 15))
+    fun ignoredWriteIsRetriedOnceAndRestoredOnStop() = runTest {
+        val backend = FakeVolumeBackend(mutableMapOf(3 to 5), mutableMapOf(3 to 30))
         val store = FakeBackupStore()
         val controller = newController(backend, store, setOf(3))
-
-        controller.update(settingsOn, appIsAudible = true)
+        backend.ignoreNextWrite = true
+        controller.update(EqualizerSettings.DEFAULT, true, 0.8f)
         testScheduler.runCurrent()
-
-        assertEquals("Громкость поднята до максимума", 15, backend.getVolume(3))
-        assertEquals(mapOf(3 to VolumeBackupEntry(5, 15)), store.saved)
-
-        controller.update(settingsOn, appIsAudible = false)
-        testScheduler.runCurrent()
-        assertEquals("Во время grace громкость ещё поднята", 15, backend.getVolume(3))
-
-        testScheduler.advanceTimeBy(SystemVolumeController.RESTORE_GRACE_MS)
-        testScheduler.runCurrent()
-
-        assertEquals("Возвращена исходная громкость", 5, backend.getVolume(3))
-        assertTrue("Резерв очищен", store.saved.isEmpty())
+        assertEquals(5, backend.getVolume(3))
+        controller.onPlaybackStarted()
+        controller.onPlaybackStarted()
+        assertEquals(24, backend.getVolume(3))
+        assertEquals(2, backend.setCalls.size)
+        assertEquals(VolumeBackupEntry(5, 24), store.saved[3])
+        backend.ignoreNextWrite = true
+        controller.update(EqualizerSettings.DEFAULT, false)
+        assertEquals(5, backend.getVolume(3))
+        testScheduler.advanceUntilIdle()
+        assertTrue(store.saved.isEmpty())
     }
 
     @Test
-    fun graceRestore_happensExactlyAt1500ms() = runTest {
+    fun ignoredMicrosoundWhileSessionPlaysKeepsOriginalBackup() = runTest {
         val backend = FakeVolumeBackend(mutableMapOf(3 to 5), mutableMapOf(3 to 15))
         val store = FakeBackupStore()
         val controller = newController(backend, store, setOf(3))
-
-        controller.update(settingsOn, appIsAudible = true)
+        controller.update(EqualizerSettings.DEFAULT, true, 0.6f)
         testScheduler.runCurrent()
-        controller.update(settingsOn, appIsAudible = false)
+        backend.ignoreNextWrite = true
+        controller.update(EqualizerSettings.DEFAULT, true, 0.8f)
         testScheduler.runCurrent()
-
-        testScheduler.advanceTimeBy(1_499)
-        testScheduler.runCurrent()
-        assertEquals("За 1 мс до 1500 громкость ещё на максимуме", 15, backend.getVolume(3))
-
-        testScheduler.advanceTimeBy(1)
-        testScheduler.runCurrent()
-        assertEquals("Ровно на 1500 мс громкость возвращена", 5, backend.getVolume(3))
+        assertEquals(9, backend.getVolume(3))
+        controller.restoreImmediately()
+        assertEquals(5, backend.getVolume(3))
+        testScheduler.advanceUntilIdle()
+        assertTrue(store.saved.isEmpty())
     }
 
     @Test
-    fun reBoostInsideGraceWindow_cancelsRestoreAndKeepsOriginalBackup() = runTest {
+    fun stopCancelsRetryBeforePlaybackStarts() = runTest {
+        val backend = FakeVolumeBackend(mutableMapOf(3 to 5), mutableMapOf(3 to 15))
+        val controller = newController(backend, FakeBackupStore(), setOf(3))
+        backend.ignoreNextWrite = true
+        controller.update(EqualizerSettings.DEFAULT, true, 1f)
+        testScheduler.runCurrent()
+        controller.update(EqualizerSettings.DEFAULT, false)
+        controller.onPlaybackStarted()
+        testScheduler.advanceUntilIdle()
+        assertEquals(5, backend.getVolume(3))
+        assertEquals(1, backend.setCalls.size)
+    }
+
+    @Test
+    fun delayedPlaybackStartAfterFirstTimerStillRetriesAndSucceeds() = runTest {
+        val backend = FakeVolumeBackend(mutableMapOf(3 to 1), mutableMapOf(3 to 15))
+        val store = FakeBackupStore()
+        val controller = newController(backend, store, setOf(3))
+        // Имитируем OxygenOS: первый вызов и первый отложенный таймер игнорируются,
+        // пока AudioTrack не открылся; затем onPlaybackStarted() проходит успешно.
+        backend.ignoreRemainingWrites = 2
+        controller.update(settingsOn, true, 0.5f)
+        testScheduler.runCurrent()
+        assertEquals(1, backend.getVolume(3))
+        testScheduler.advanceTimeBy(200L)
+        testScheduler.runCurrent()
+        assertEquals(1, backend.getVolume(3))
+        controller.onPlaybackStarted()
+        assertEquals(8, backend.getVolume(3))
+        testScheduler.advanceUntilIdle()
+        assertEquals(VolumeBackupEntry(1, 8), store.saved[3])
+    }
+
+    @Test
+    fun coarseSteppedActualVolumeIsRecordedAndRestoredOnStop() = runTest {
+        val backend = FakeVolumeBackend(mutableMapOf(3 to 0), mutableMapOf(3 to 150))
+        backend.coarseStep = 10
+        val store = FakeBackupStore()
+        val controller = newController(backend, store, setOf(3))
+        controller.update(settingsOn, true, 0.5f)
+        testScheduler.runCurrent()
+        // 50% от 150 = 75, шаг 10 даёт 80 — контроллер запоминает фактический target 80.
+        assertEquals(80, backend.getVolume(3))
+        assertEquals(VolumeBackupEntry(0, 80), store.saved[3])
+        controller.update(settingsOn, false)
+        testScheduler.runCurrent()
+        assertEquals(0, backend.getVolume(3))
+        assertTrue(store.saved.isEmpty())
+    }
+
+    @Test
+    fun pauseImmediatelyRestoresAndResumeCapturesNewLevel() = runTest {
         val backend = FakeVolumeBackend(mutableMapOf(3 to 5), mutableMapOf(3 to 15))
         val store = FakeBackupStore()
         val controller = newController(backend, store, setOf(3))
-
-        controller.update(settingsOn, appIsAudible = true)
+        controller.update(settingsOn, true, 1f)
         testScheduler.runCurrent()
-        controller.update(settingsOn, appIsAudible = false)
+        assertEquals(15, backend.getVolume(3))
+        controller.update(settingsOn, false, 1f)
+        assertEquals(5, backend.getVolume(3))
+        backend.volumes[3] = 7
+        controller.update(settingsOn, true, 1f)
         testScheduler.runCurrent()
-
-        testScheduler.advanceTimeBy(1_000)
-        controller.update(settingsOn, appIsAudible = true)
-        testScheduler.runCurrent()
-        testScheduler.advanceTimeBy(2_000)
-        testScheduler.runCurrent()
-
-        assertEquals("Повторный звук поднял громкость снова", 15, backend.getVolume(3))
-        assertEquals(
-            "Резерв сохранил ИСХОДНЫЙ уровень",
-            mapOf(3 to VolumeBackupEntry(5, 15)),
-            store.saved
-        )
+        assertEquals(VolumeBackupEntry(7, 15), store.saved[3])
+        controller.update(settingsOn, false, 1f)
+        assertEquals(7, backend.getVolume(3))
     }
 
-    // ------------------------------------------------------------------
     // Немедленное восстановление
     // ------------------------------------------------------------------
 
     @Test
-    fun equalizerOff_restoresImmediatelyWithoutGrace() = runTest {
+    fun scheduledModeOff_restoresImmediatelyWithoutGrace() = runTest {
         val backend = FakeVolumeBackend(mutableMapOf(3 to 5), mutableMapOf(3 to 15))
         val store = FakeBackupStore()
         val controller = newController(backend, store, setOf(3))
 
-        controller.update(settingsOn, appIsAudible = true)
+        controller.update(settingsOn, appIsAudible = true, scheduledLevel = 1f)
         testScheduler.runCurrent()
         assertEquals(15, backend.getVolume(3))
 
-        controller.update(settingsEqualizerOff, appIsAudible = true)
-        assertEquals("Эквалайзер выключен — уровень вернулся сразу", 5, backend.getVolume(3))
+        controller.update(settingsScheduledOff, appIsAudible = true, scheduledLevel = 1f)
+        assertEquals("Режим от максимума выключен — уровень вернулся сразу", 5, backend.getVolume(3))
 
-        testScheduler.runCurrent()
-        assertTrue(store.saved.isEmpty())
-    }
-
-    @Test
-    fun systemVolumeSwitchOff_restoresImmediately() = runTest {
-        val backend = FakeVolumeBackend(mutableMapOf(3 to 5), mutableMapOf(3 to 15))
-        val store = FakeBackupStore()
-        val controller = newController(backend, store, setOf(3))
-
-        controller.update(settingsOn, appIsAudible = true)
-        testScheduler.runCurrent()
-
-        controller.update(settingsSystemVolumeOff, appIsAudible = true)
-
-        assertEquals(5, backend.getVolume(3))
-    }
-
-    @Test
-    fun equalizerOffDuringGrace_restoresImmediately() = runTest {
-        val backend = FakeVolumeBackend(mutableMapOf(3 to 5), mutableMapOf(3 to 15))
-        val store = FakeBackupStore()
-        val controller = newController(backend, store, setOf(3))
-
-        controller.update(settingsOn, appIsAudible = true)
-        testScheduler.runCurrent()
-        controller.update(settingsOn, appIsAudible = false)
-        testScheduler.runCurrent()
-        testScheduler.advanceTimeBy(500)
-        testScheduler.runCurrent()
-        assertEquals("Grace ещё не истёк", 15, backend.getVolume(3))
-
-        // Звук уже молчит, но выключение эквалайзера обязано вернуть уровень сразу.
-        controller.update(settingsEqualizerOff, appIsAudible = false)
-
-        assertEquals("Без ожидания остатка grace", 5, backend.getVolume(3))
         testScheduler.runCurrent()
         assertTrue(store.saved.isEmpty())
     }
@@ -264,7 +343,7 @@ class SystemVolumeControllerTest {
         val store = FakeBackupStore()
         val controller = newController(backend, store, setOf(3))
 
-        controller.update(settingsOn, appIsAudible = true)
+        controller.update(settingsOn, appIsAudible = true, scheduledLevel = 1f)
         testScheduler.runCurrent()
 
         controller.restoreImmediately()
@@ -297,15 +376,13 @@ class SystemVolumeControllerTest {
         val store = FakeBackupStore()
         val controller = newController(backend, store, setOf(3))
 
-        controller.update(settingsOn, appIsAudible = true)
+        controller.update(settingsOn, appIsAudible = true, scheduledLevel = 1f)
         testScheduler.runCurrent()
 
         // Пользователь вручную изменил громкость, пока играла музыка.
         backend.volumes[3] = 8
 
-        controller.update(settingsOn, appIsAudible = false)
-        testScheduler.runCurrent()
-        testScheduler.advanceTimeBy(SystemVolumeController.RESTORE_GRACE_MS)
+        controller.update(settingsOn, appIsAudible = false, scheduledLevel = 1f)
         testScheduler.runCurrent()
 
         assertEquals("Ручной уровень пользователя не перезаписан", 8, backend.getVolume(3))
@@ -326,7 +403,7 @@ class SystemVolumeControllerTest {
         val store = FakeBackupStore()
         val controller = newController(backend, store, setOf(3, 4))
 
-        controller.update(settingsOn, appIsAudible = true)
+        controller.update(settingsOn, appIsAudible = true, scheduledLevel = 1f)
         testScheduler.runCurrent()
         assertEquals(15, backend.getVolume(3))
         assertEquals(7, backend.getVolume(4))
@@ -338,9 +415,7 @@ class SystemVolumeControllerTest {
             store.saved
         )
 
-        controller.update(settingsOn, appIsAudible = false)
-        testScheduler.runCurrent()
-        testScheduler.advanceTimeBy(SystemVolumeController.RESTORE_GRACE_MS)
+        controller.update(settingsOn, appIsAudible = false, scheduledLevel = 1f)
         testScheduler.runCurrent()
 
         assertEquals("Поток 3 вернулся к 5", 5, backend.getVolume(3))
@@ -358,13 +433,11 @@ class SystemVolumeControllerTest {
         val store = FakeBackupStore()
         val controller = newController(backend, store, setOf(3))
 
-        controller.update(settingsOn, appIsAudible = true)
+        controller.update(settingsOn, appIsAudible = true, scheduledLevel = 1f)
         testScheduler.runCurrent()
         assertEquals(1, store.saveCount)
 
-        controller.update(settingsOn, appIsAudible = false)
-        testScheduler.runCurrent()
-        controller.update(settingsOn, appIsAudible = true)
+        controller.update(settingsOn, appIsAudible = true, scheduledLevel = 1f)
         testScheduler.runCurrent()
 
         assertEquals("Повторный подъём не перезаписывает резерв", 1, store.saveCount)
@@ -385,7 +458,7 @@ class SystemVolumeControllerTest {
             }
         }
 
-        controller.update(settingsOn, appIsAudible = true)
+        controller.update(settingsOn, appIsAudible = true, scheduledLevel = 1f)
         testScheduler.runCurrent()
 
         assertTrue(
@@ -402,7 +475,7 @@ class SystemVolumeControllerTest {
         val controller = newController(backend, store, setOf(3))
 
         // Процесс «умер» сразу после записи резерва, но до setVolume.
-        controller.update(settingsOn, appIsAudible = true)
+        controller.update(settingsOn, appIsAudible = true, scheduledLevel = 1f)
         testScheduler.runCurrent()
 
         assertEquals("Без сохранённого резерва громкость не поднимается", 5, backend.getVolume(3))
@@ -468,7 +541,7 @@ class SystemVolumeControllerTest {
         val store = FakeBackupStore()
         val controller = newController(backend, store, setOf(3))
 
-        controller.update(settingsOn, appIsAudible = true)
+        controller.update(settingsOn, appIsAudible = true, scheduledLevel = 1f)
         testScheduler.runCurrent()
         assertEquals(15, backend.getVolume(3))
 
@@ -489,26 +562,25 @@ class SystemVolumeControllerTest {
         val controller = newController(backend, store, setOf(3))
 
         backend.throwOnMax = true
-        controller.update(settingsOn, appIsAudible = true)
+        controller.update(settingsOn, appIsAudible = true, scheduledLevel = 1f)
         testScheduler.runCurrent()
         assertTrue(backend.setCalls.isEmpty())
 
         backend.throwOnMax = false
         backend.throwOnGet = true
-        controller.update(settingsOn, appIsAudible = false)
-        testScheduler.runCurrent()
-        testScheduler.advanceTimeBy(SystemVolumeController.RESTORE_GRACE_MS)
+        controller.update(settingsOn, appIsAudible = false, scheduledLevel = 1f)
         testScheduler.runCurrent()
 
         backend.throwOnGet = false
         backend.throwOnSet = true
-        controller.update(settingsOn, appIsAudible = false)
+        controller.update(settingsOn, appIsAudible = false, scheduledLevel = 1f)
         testScheduler.runCurrent()
-        controller.update(settingsOn, appIsAudible = true)
+        controller.update(settingsOn, appIsAudible = true, scheduledLevel = 1f)
         testScheduler.runCurrent()
 
-        // Ни одно исключение не вышло наружу; резерв записан, подъём не случился.
-        assertTrue(store.saved.isNotEmpty())
+        // Неудачная попытка без изменения уровня не оставляет ложную цель.
+        assertTrue(store.saveCount > 0)
+        assertTrue(store.saved.isEmpty())
         assertTrue("Сбой set не добавил вызовов", backend.setCalls.isEmpty())
         assertEquals(5, backend.getVolume(3))
     }
@@ -519,7 +591,7 @@ class SystemVolumeControllerTest {
         val store = FakeBackupStore()
         val controller = newController(backend, store, setOf(3))
 
-        controller.update(settingsOn, appIsAudible = true)
+        controller.update(settingsOn, appIsAudible = true, scheduledLevel = 1f)
         testScheduler.runCurrent()
         assertEquals(15, backend.getVolume(3))
 
@@ -547,15 +619,15 @@ class SystemVolumeControllerTest {
         val store = FakeBackupStore().apply { throwOnLoad = true }
         val controller = newController(backend, store, setOf(3))
 
-        controller.update(settingsOn, appIsAudible = true)
+        controller.update(settingsOn, appIsAudible = true, scheduledLevel = 1f)
         testScheduler.runCurrent()
         assertTrue("Без резерва подъём не выполняется", backend.setCalls.isEmpty())
 
         store.throwOnLoad = false
         store.throwOnSave = true
-        controller.update(settingsOn, appIsAudible = false)
+        controller.update(settingsOn, appIsAudible = false, scheduledLevel = 1f)
         testScheduler.runCurrent()
-        controller.update(settingsOn, appIsAudible = true)
+        controller.update(settingsOn, appIsAudible = true, scheduledLevel = 1f)
         testScheduler.runCurrent()
         assertTrue("Сбой записи резерва отменяет подъём", backend.setCalls.isEmpty())
     }
@@ -566,7 +638,7 @@ class SystemVolumeControllerTest {
         val store = FakeBackupStore()
         val controller = newController(backend, store, setOf(3))
 
-        controller.update(settingsOn, appIsAudible = true)
+        controller.update(settingsOn, appIsAudible = true, scheduledLevel = 1f)
         testScheduler.runCurrent()
 
         assertEquals(5, backend.getVolume(3))
@@ -585,5 +657,232 @@ class SystemVolumeControllerTest {
 
         assertTrue(backend.setCalls.isEmpty())
         assertEquals("Резерв сохранён для следующей попытки", mapOf(3 to VolumeBackupEntry(4, 15)), store.saved)
+    }
+
+    // ------------------------------------------------------------------
+    // VolumeAdjustStrategy: обход блокировки setStreamVolume (OxygenOS/ColorOS)
+    // ------------------------------------------------------------------
+
+    @Test
+    fun volumeAdjustStrategy_usesDirectWhenAllowed() {
+        var current = 0
+        var adjustCalls = 0
+        val strategy = VolumeAdjustStrategy.apply(
+            targetIndex = 8,
+            maxIndex = 15,
+            getVolume = { current },
+            isMuted = { current == 0 },
+            setDirect = { target, flags -> if (flags == 0) current = target },
+            adjust = { _, _ -> adjustCalls++ },
+            flagShowUi = 1,
+            adjustRaise = 1,
+            adjustLower = -1,
+            adjustUnmute = 100
+        )
+        assertEquals(VolumeAdjustStrategy.DIRECT, strategy)
+        assertEquals(8, current)
+        assertEquals(0, adjustCalls)
+    }
+
+    @Test
+    fun volumeAdjustStrategy_fallsBackToSilentSteppingWhenDirectBlocked() {
+        var current = 0
+        val usedFlags = mutableListOf<Int>()
+        val strategy = VolumeAdjustStrategy.apply(
+            targetIndex = 8,
+            maxIndex = 15,
+            getVolume = { current },
+            isMuted = { false },
+            setDirect = { _, _ -> /* OxygenOS игнорирует setStreamVolume */ },
+            adjust = { dir, flags ->
+                usedFlags += flags
+                if (dir == 1) current = (current + 1).coerceAtMost(15)
+                if (dir == -1) current = (current - 1).coerceAtLeast(0)
+            },
+            flagShowUi = 1,
+            adjustRaise = 1,
+            adjustLower = -1,
+            adjustUnmute = 100
+        )
+        assertEquals(VolumeAdjustStrategy.STEP_SILENT, strategy)
+        assertEquals(8, current)
+        assertTrue("Только тихие флаги", usedFlags.all { it == 0 })
+    }
+
+    @Test
+    fun volumeAdjustStrategy_handlesCoarseStepsWithoutInfiniteLoop() {
+        var current = 0
+        val strategy = VolumeAdjustStrategy.apply(
+            targetIndex = 72,
+            maxIndex = 150,
+            getVolume = { current },
+            isMuted = { false },
+            setDirect = { _, _ -> },
+            adjust = { dir, _ ->
+                if (dir == 1) current = (current + 10).coerceAtMost(150)
+                if (dir == -1) current = (current - 10).coerceAtLeast(0)
+            },
+            flagShowUi = 1,
+            adjustRaise = 1,
+            adjustLower = -1,
+            adjustUnmute = 100
+        )
+        assertEquals(VolumeAdjustStrategy.STEP_SILENT, strategy)
+        assertEquals("Остановился на ближайшем шаге 70", 70, current)
+    }
+
+    @Test
+    fun volumeAdjustStrategy_unmutesThenSetsDirect() {
+        var current = 0
+        var muted = true
+        val strategy = VolumeAdjustStrategy.apply(
+            targetIndex = 8,
+            maxIndex = 15,
+            getVolume = { current },
+            isMuted = { muted },
+            setDirect = { target, _ -> if (!muted) current = target },
+            adjust = { dir, _ -> if (dir == 100) muted = false },
+            flagShowUi = 1,
+            adjustRaise = 1,
+            adjustLower = -1,
+            adjustUnmute = 100
+        )
+        assertEquals(VolumeAdjustStrategy.UNMUTE_AND_DIRECT, strategy)
+        assertEquals(8, current)
+    }
+
+    @Test
+    fun volumeAdjustStrategy_usesUiFlagOnlyWhenSilentCallsCompletelyIgnored() {
+        var current = 1
+        val strategy = VolumeAdjustStrategy.apply(
+            targetIndex = 8,
+            maxIndex = 15,
+            getVolume = { current },
+            isMuted = { false },
+            setDirect = { target, flags -> if (flags == 1) current = target },
+            adjust = { _, _ -> },
+            flagShowUi = 1,
+            adjustRaise = 1,
+            adjustLower = -1,
+            adjustUnmute = 100
+        )
+        assertEquals(VolumeAdjustStrategy.DIRECT_WITH_UI, strategy)
+        assertEquals(8, current)
+    }
+
+    @Test
+    fun delayedRestoreRetriesUntilConfirmedAndClearsBackup() = runTest {
+        val backend = FakeVolumeBackend(mutableMapOf(3 to 4), mutableMapOf(3 to 15))
+        val store = FakeBackupStore()
+        val controller = newController(backend, store, setOf(3))
+        controller.update(settingsOn, appIsAudible = true, scheduledLevel = 0.8f)
+        testScheduler.runCurrent()
+        assertEquals(12, backend.getVolume(3))
+
+        // Имитируем OEM/Bluetooth: обе немедленные записи возврата игнорируются,
+        // затем отложенный повтор успешно уменьшает громкость до исходных 4.
+        backend.ignoreRemainingWrites = 2
+        controller.update(settingsOn, appIsAudible = false, scheduledLevel = 0.8f)
+        testScheduler.runCurrent()
+        assertEquals(12, backend.getVolume(3))
+        assertEquals(VolumeBackupEntry(4, 12), store.saved[3])
+
+        testScheduler.advanceTimeBy(150L)
+        testScheduler.runCurrent()
+        assertEquals(4, backend.getVolume(3))
+        assertTrue(store.saved.isEmpty())
+    }
+
+    @Test
+    fun partialRestoreStepIsCompletedOnRetryWithoutMistakingForUserChange() = runTest {
+        var stepCalls = 0
+        val backend = FakeVolumeBackend(mutableMapOf(3 to 3), mutableMapOf(3 to 15))
+        val store = FakeBackupStore()
+        val controller = newController(backend, store, setOf(3))
+        controller.update(settingsOn, appIsAudible = true, scheduledLevel = 0.8f)
+        testScheduler.runCurrent()
+        assertEquals(12, backend.getVolume(3))
+
+        // На первых двух вызовах возврата громкость падает лишь частично (12 -> 10),
+        // на отложенном повторе доходит до 3.
+        backend.onSet = { stream, target ->
+            if (target == 3) {
+                stepCalls++
+                if (stepCalls <= 2) {
+                    backend.ignoreNextWrite = true
+                    backend.volumes[stream] = 10
+                }
+            }
+        }
+        controller.update(settingsOn, appIsAudible = false, scheduledLevel = null)
+        testScheduler.runCurrent()
+        assertEquals(10, backend.getVolume(3))
+
+        testScheduler.advanceTimeBy(150L)
+        testScheduler.runCurrent()
+        assertEquals(3, backend.getVolume(3))
+        assertTrue(store.saved.isEmpty())
+    }
+
+    @Test
+    fun restoreImmediatelyBeforeBackupLoadedStillRestoresPersistedBackup() = runTest {
+        val backend = FakeVolumeBackend(mutableMapOf(3 to 12), mutableMapOf(3 to 15))
+        val store = FakeBackupStore(mapOf(3 to VolumeBackupEntry(4, 12)))
+        val controller = newController(backend, store, setOf(3))
+
+        controller.restoreImmediately()
+        testScheduler.runCurrent()
+
+        assertEquals(4, backend.getVolume(3))
+        assertTrue(store.saved.isEmpty())
+    }
+
+    @Test
+    fun volumeAdjustStrategy_mutesWhenRestoringToZeroAndDirectBlocked() {
+        var current = 12
+        val strategy = VolumeAdjustStrategy.apply(
+            targetIndex = 0,
+            maxIndex = 15,
+            getVolume = { current },
+            isMuted = { current == 0 },
+            setDirect = { _, _ -> /* игнорируется */ },
+            adjust = { dir, _ ->
+                if (dir == -100) current = 0
+                if (dir == -1 && current > 1) current--
+            },
+            flagShowUi = 1,
+            adjustRaise = 1,
+            adjustLower = -1,
+            adjustUnmute = 100,
+            adjustMute = -100
+        )
+        assertEquals(VolumeAdjustStrategy.MUTE_AND_DIRECT, strategy)
+        assertEquals(0, current)
+    }
+
+    @Test
+    fun volumeAdjustStrategy_stalledSilentStepFallsBackToUiToReachTarget() {
+        var current = 12
+        var silentLowerCalls = 0
+        val strategy = VolumeAdjustStrategy.apply(
+            targetIndex = 4,
+            maxIndex = 15,
+            getVolume = { current },
+            isMuted = { false },
+            setDirect = { target, flags -> if (flags == 1) current = target },
+            adjust = { dir, flags ->
+                if (dir == -1 && flags == 0 && silentLowerCalls < 1) {
+                    silentLowerCalls++
+                    current--
+                }
+            },
+            flagShowUi = 1,
+            adjustRaise = 1,
+            adjustLower = -1,
+            adjustUnmute = 100,
+            adjustMute = -100
+        )
+        assertEquals(VolumeAdjustStrategy.DIRECT_WITH_UI, strategy)
+        assertEquals(4, current)
     }
 }

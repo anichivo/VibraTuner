@@ -1,49 +1,32 @@
-import java.util.Properties
-
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.android)
   alias(libs.plugins.compose.compiler)
 }
 
-// Release signing is optional: без keystore.properties собирается неподписанный APK.
-val keystorePropertiesFile = rootProject.file("keystore.properties")
-val keystoreProperties = Properties()
-if (keystorePropertiesFile.exists()) {
-    keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }
-}
-val hasReleaseSigning = keystorePropertiesFile.exists() &&
-    listOf("storeFile", "storePassword", "keyAlias", "keyPassword").all {
-        !keystoreProperties.getProperty(it).isNullOrBlank()
-    }
-
 android {
     namespace = "com.personal.vibratuner"
     compileSdk = 36
     defaultConfig {
         applicationId = "com.personal.vibratuner"
-        minSdk = 31
+        minSdk = 28
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
-    }
-
-    signingConfigs {
-        if (hasReleaseSigning) {
-            create("release") {
-                storeFile = file(keystoreProperties.getProperty("storeFile"))
-                storePassword = keystoreProperties.getProperty("storePassword")
-                keyAlias = keystoreProperties.getProperty("keyAlias")
-                keyPassword = keystoreProperties.getProperty("keyPassword")
-            }
-        }
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        versionCode = 3
+        versionName = "2.1"
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
-            signingConfig = signingConfigs.findByName("release")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+        // Локальная установка поверх debug с тем же ключом. У release своя подпись.
+        create("compact") {
+            initWith(getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
         }
     }
     compileOptions {
@@ -52,10 +35,12 @@ android {
     }
     buildFeatures {
       compose = true
-      aidl = false
+      aidl = true
       buildConfig = false
       shaders = false
     }
+
+    sourceSets["main"].aidl.srcDir(rootProject.file("youtube-ipc/aidl"))
 
     packaging {
       resources {
@@ -84,7 +69,6 @@ dependencies {
 
   // Compose
   implementation(libs.androidx.compose.ui)
-  implementation(libs.androidx.compose.ui.tooling.preview)
   implementation(libs.androidx.compose.material3)
   // Tooling
   debugImplementation(libs.androidx.compose.ui.tooling)
@@ -105,8 +89,8 @@ dependencies {
   // Icons
   implementation(libs.androidx.compose.material.icons)
 
-  // Room annotations / runtime
-  implementation(libs.androidx.room.runtime)
+  // SQLiteAppDatabase uses platform SQLite and only the Room annotations.
+  implementation(libs.androidx.room.common)
 
   // DataStore
   implementation(libs.androidx.datastore.preferences)
@@ -115,7 +99,21 @@ dependencies {
   implementation(libs.androidx.media3.exoplayer)
   implementation(libs.androidx.media3.session)
   implementation(libs.androidx.media3.common)
+}
 
-  // DocumentFile
-  implementation(libs.androidx.documentfile)
+// AGP 9.0 exposes outputFileName only on the implementation.
+androidComponents.onVariants(androidComponents.selector().withBuildType("compact")) { variant ->
+    variant.outputs.forEach {
+        (it as com.android.build.api.variant.impl.VariantOutputImpl).outputFileName.set("VibraTuner.apk")
+    }
+}
+
+// Reject transitive engine dependencies as well as direct ones.
+configurations.configureEach {
+    resolutionStrategy.eachDependency {
+        val module = (requested.group + ":" + requested.name).lowercase()
+        check(listOf("youtubedl", "yt-dlp", "ffmpeg", "quickjs", "chaquo.python").none(module::contains)) {
+            "$requested belongs in :youtube-plugin only"
+        }
+    }
 }

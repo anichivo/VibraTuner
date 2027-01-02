@@ -1,5 +1,6 @@
 package com.personal.vibratuner.ui.player
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
@@ -7,14 +8,15 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -35,30 +37,68 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.personal.vibratuner.R
+import com.personal.vibratuner.audio.SleepTimer
 import com.personal.vibratuner.audio.coordinator.PlaybackMode
+import com.personal.vibratuner.audio.generator.LIVE_GENERATOR_URI
+import com.personal.vibratuner.data.local.db.TrackEntity
+import com.personal.vibratuner.data.local.generated.GeneratedTrack
 import com.personal.vibratuner.theme.AppTheme
 import com.personal.vibratuner.ui.components.FavoriteToggleButton
+import com.personal.vibratuner.ui.components.collectDerivedStateWithLifecycle
 import com.personal.vibratuner.ui.components.formatTrackDuration
+import com.personal.vibratuner.ui.music.MusicUiState
 import com.personal.vibratuner.ui.music.MusicViewModel
+import com.personal.vibratuner.ui.music.PlaybackProgressUiState
 import kotlinx.coroutines.delay
+
+@Immutable
+private data class MiniPlayerUiState(
+    val currentTrack: TrackEntity?,
+    val isPlaying: Boolean,
+    val alarmMusicActive: Boolean,
+    val sleepTimer: SleepTimer?,
+    val playbackMode: PlaybackMode,
+    val isFavorite: Boolean
+)
+
+private fun MusicUiState.toMiniPlayerState(): MiniPlayerUiState {
+    val track = currentTrack
+    return MiniPlayerUiState(
+        currentTrack = track,
+        isPlaying = isPlaying,
+        alarmMusicActive = alarmMusicActive,
+        sleepTimer = sleepTimer,
+        playbackMode = playbackMode,
+        isFavorite = track != null && track.uri in favoriteUris
+    )
+}
 
 /**
  * Глобальный мини-плеер (часть 4): единственная ПЛАВАЮЩАЯ карточка на всё
@@ -90,38 +130,17 @@ fun MiniPlayer(
     onBodyClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val progress by viewModel.playbackProgress.collectAsStateWithLifecycle()
+    val uiState by viewModel.uiState.collectDerivedStateWithLifecycle { it.toMiniPlayerState() }
     val track = uiState.currentTrack ?: return
+    val live = track.uri == LIVE_GENERATOR_URI
     val dimens = AppTheme.dimens
-    val lifecycleOwner = LocalLifecycleOwner.current
 
-    val belongsToTrack = progress.trackId == track.id
-    val durationMs = (if (belongsToTrack) progress.durationMs else 0L)
-        .takeIf { it > 0L }
-        ?: track.durationMs.takeIf { it > 0L }
-        ?: 0L
-    val positionMs = if (belongsToTrack) progress.positionMs.coerceAtLeast(0L) else 0L
-    val pendingSeekFraction = if (belongsToTrack) progress.pendingSeekFraction else null
-
-    // Пока идёт жест, показываем позицию жеста и НЕ даём секундным обновлениям
-    // прогресса дёргать полосу. Seek отправляется один раз в конце жеста.
-    var dragFraction by remember(track.id) { mutableStateOf<Float?>(null) }
-    val liveFraction = when {
-        dragFraction != null -> dragFraction!!
-        durationMs > 0L -> (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-        pendingSeekFraction != null -> pendingSeekFraction
-        else -> 0f
-    }
-
-    // Тикер живёт в этом листе: обновляется только мини-плеер, а не весь экран.
-    LaunchedEffect(uiState.isPlaying, track.id, durationMs, pendingSeekFraction) {
-        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (true) {
-                viewModel.refreshPlaybackPosition()
-                if (!uiState.isPlaying && durationMs > 0L && pendingSeekFraction == null) break
-                delay(1000L)
-            }
+    // Заголовок перерисовывается только при смене известной длительности, а не
+    // на каждом секундном тике позиции.
+    val progressState = viewModel.playbackProgress.collectAsStateWithLifecycle()
+    val resolvedDurationMs by remember(progressState, track.uri, track.durationMs) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            progressState.value.durationFor(track.uri, track.durationMs)
         }
     }
 
@@ -129,7 +148,7 @@ fun MiniPlayer(
     // Одна строка «Длительность • Название»: разделитель и порядок — в
     // strings.xml. Исполнитель НЕ выводится. Если длительность неизвестна —
     // только название, без префикса и без разделителя.
-    val durationText = formatTrackDuration(durationMs)
+    val durationText = formatTrackDuration(resolvedDurationMs)
     val nowPlayingText = if (durationText != null) {
         stringResource(R.string.miniplayer_now_playing_format, durationText, track.title)
     } else {
@@ -159,7 +178,7 @@ fun MiniPlayer(
                     start = dimens.spacingMd,
                     end = dimens.spacingMd,
                     top = dimens.miniPlayerTopPadding,
-                    bottom = dimens.miniPlayerBottomPadding
+                    bottom = if (live) dimens.miniPlayerTopPadding else dimens.miniPlayerBottomPadding
                 )
         ) {
             // Строка 1: ОДНА строка «Длительность • Название» — без иконки-ноты
@@ -172,11 +191,7 @@ fun MiniPlayer(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = dimens.miniPlayerTitleHeight)
-                    .clickable(
-                        onClickLabel = openTrackLabel,
-                        onClick = onBodyClick
-                    ),
+                    .heightIn(min = dimens.miniPlayerTitleHeight),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
@@ -185,20 +200,49 @@ fun MiniPlayer(
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     modifier = Modifier
-                        .fillMaxWidth()
+                        .weight(1f)
+                        .heightIn(min = dimens.miniPlayerTitleHeight)
+                        .clickable(onClickLabel = openTrackLabel, onClick = onBodyClick)
+                        .wrapContentHeight()
                         .basicMarquee()
                 )
+                var sleepTimerDialogOpen by rememberSaveable { mutableStateOf(false) }
+                LaunchedEffect(uiState.alarmMusicActive) {
+                    if (uiState.alarmMusicActive) sleepTimerDialogOpen = false
+                }
+                if (live) {
+                    MiniPlayerIconButton(
+                        imageVector = if (uiState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = stringResource(
+                            if (uiState.isPlaying) R.string.action_pause else R.string.action_play
+                        ),
+                        tint = MaterialTheme.colorScheme.primary,
+                        onClick = viewModel::onPlayPauseClick
+                    )
+                }
+                if (!uiState.alarmMusicActive) {
+                    SleepTimerButton(
+                        timer = uiState.sleepTimer,
+                        onChange = viewModel::onSleepTimerChanged,
+                        showDialog = sleepTimerDialogOpen,
+                        onShowDialogChange = { sleepTimerDialogOpen = it }
+                    )
+                }
             }
 
             // Строка 2: тонкая полоса seek без дополнительных вертикальных отступов.
-            MiniPlayerSeekBar(
-                fraction = liveFraction,
-                onValueChange = { dragFraction = it },
-                onValueChangeFinished = {
-                    dragFraction?.let { viewModel.onSeekFraction(it) }
-                    dragFraction = null
-                }
-            )
+            // Изолирована в отдельный лист композиции: секундный тик обновляет
+            // только полосу прогресса, не затрагивая бегущую строку и кнопки.
+            if (live) return@Column
+            if (track.durationMs != 0L || !GeneratedTrack.isSyntheticUri(track.uri)) {
+                MiniPlayerProgressSection(
+                    viewModel = viewModel,
+                    trackUri = track.uri,
+                    progressState = progressState,
+                    durationMs = resolvedDurationMs,
+                    isPlaying = uiState.isPlaying
+                )
+            }
 
             // Строка 3: пять кнопок на одной линии. Главная тройка
             // [предыдущий] [PLAY/PAUSE] [следующий] стоит РОВНО по центру плеера:
@@ -207,83 +251,88 @@ fun MiniPlayer(
             // Слева — режим (shuffle/repeat), справа — ♥ зеркально: обе боковые
             // кнопки одного размера и на одинаковом расстоянии от края.
             // Зазор между тройкой и каждой боковой кнопкой — miniPlayerControlsGap.
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(dimens.miniPlayerHeight),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    modifier = Modifier.weight(1f),
-                    contentAlignment = Alignment.CenterStart
-                ) {
-                    PlaybackModeButton(
-                        mode = uiState.playbackMode,
-                        onClick = { viewModel.onPlaybackModeClick() }
-                    )
-                }
-
-                // Общий горизонтальный отступ у тройки: он гарантирует зазор
-                // до каждой боковой кнопки и не сдвигает тройку от центра.
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                // На узком экране сначала убираем зазоры, сохраняя зоны нажатия кнопок.
+                val controlsWidth = dimens.minTouchTarget * 5 + dimens.spacingSm * 2
+                val sideGap = ((maxWidth - controlsWidth) / 2).coerceIn(Dp(0f), dimens.miniPlayerControlsGap)
                 Row(
-                    modifier = Modifier.padding(
-                        horizontal = dimens.miniPlayerControlsGap
-                    ),
-                    horizontalArrangement = Arrangement.spacedBy(dimens.spacingSm),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(dimens.miniPlayerHeight),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    MiniPlayerIconButton(
-                        imageVector = Icons.Default.SkipPrevious,
-                        contentDescription = stringResource(R.string.action_previous),
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        onClick = { viewModel.onPreviousClick() }
-                    )
-                    // Нажатое состояние акцентной play/pause — Accent pressed из темы.
-                    val playInteraction = remember { MutableInteractionSource() }
-                    val playPressed by playInteraction.collectIsPressedAsState()
-                    FilledIconButton(
-                        onClick = { viewModel.onPlayPauseClick() },
-                        modifier = Modifier.size(dimens.playButtonSize),
-                        interactionSource = playInteraction,
-                        colors = IconButtonDefaults.filledIconButtonColors(
-                            containerColor = if (playPressed) {
-                                AppTheme.accentPressed
-                            } else {
-                                MaterialTheme.colorScheme.primary
-                            },
-                            contentColor = MaterialTheme.colorScheme.onPrimary
-                        )
+                    Box(
+                        modifier = Modifier.weight(1f),
+                        contentAlignment = Alignment.CenterStart
                     ) {
-                        Icon(
-                            imageVector = if (uiState.isPlaying) {
-                                Icons.Default.Pause
-                            } else {
-                                Icons.Default.PlayArrow
-                            },
-                            contentDescription = if (uiState.isPlaying) {
-                                stringResource(R.string.action_pause)
-                            } else {
-                                stringResource(R.string.action_play)
-                            },
-                            modifier = Modifier.size(dimens.iconSizeLg)
+                        PlaybackModeButton(
+                            mode = uiState.playbackMode,
+                            onClick = { viewModel.onPlaybackModeClick() }
                         )
                     }
-                    MiniPlayerIconButton(
-                        imageVector = Icons.Default.SkipNext,
-                        contentDescription = stringResource(R.string.action_next),
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        onClick = { viewModel.onNextClick() }
-                    )
-                }
 
-                Box(
-                    modifier = Modifier.weight(1f),
-                    contentAlignment = Alignment.CenterEnd
-                ) {
-                    FavoriteToggleButton(
-                        isFavorite = track.uri in uiState.favoriteUris,
-                        onToggle = { viewModel.onFavoriteToggle(track) }
-                    )
+                    // Общий горизонтальный отступ у тройки: он гарантирует зазор
+                    // до каждой боковой кнопки и не сдвигает тройку от центра.
+                    Row(
+                        modifier = Modifier.padding(
+                            horizontal = sideGap
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(dimens.spacingSm),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        MiniPlayerIconButton(
+                            imageVector = Icons.Default.SkipPrevious,
+                            contentDescription = stringResource(R.string.action_previous),
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            onClick = { viewModel.onPreviousClick() }
+                        )
+                        // Нажатое состояние акцентной play/pause — Accent pressed из темы.
+                        val playInteraction = remember { MutableInteractionSource() }
+                        val playPressed by playInteraction.collectIsPressedAsState()
+                        FilledIconButton(
+                            onClick = { viewModel.onPlayPauseClick() },
+                            modifier = Modifier.size(dimens.playButtonSize),
+                            interactionSource = playInteraction,
+                            colors = IconButtonDefaults.filledIconButtonColors(
+                                containerColor = if (playPressed) {
+                                    AppTheme.accentPressed
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            )
+                        ) {
+                            Icon(
+                                imageVector = if (uiState.isPlaying) {
+                                    Icons.Default.Pause
+                                } else {
+                                    Icons.Default.PlayArrow
+                                },
+                                contentDescription = if (uiState.isPlaying) {
+                                    stringResource(R.string.action_pause)
+                                } else {
+                                    stringResource(R.string.action_play)
+                                },
+                                modifier = Modifier.size(dimens.iconSizeLg)
+                            )
+                        }
+                        MiniPlayerIconButton(
+                            imageVector = Icons.Default.SkipNext,
+                            contentDescription = stringResource(R.string.action_next),
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            onClick = { viewModel.onNextClick() }
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier.weight(1f),
+                        contentAlignment = Alignment.CenterEnd
+                    ) {
+                        FavoriteToggleButton(
+                            isFavorite = uiState.isFavorite,
+                            onToggle = { viewModel.onFavoriteToggle(track) }
+                        )
+                    }
                 }
             }
         }
@@ -350,6 +399,53 @@ private fun MiniPlayerIconButton(
     }
 }
 
+@Composable
+private fun MiniPlayerProgressSection(
+    viewModel: MusicViewModel,
+    trackUri: String,
+    progressState: State<PlaybackProgressUiState>,
+    durationMs: Long,
+    isPlaying: Boolean
+) {
+    val progress by progressState
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    val belongsToTrack = progress.trackUri == trackUri
+    val positionMs = if (belongsToTrack) progress.positionMs.coerceAtLeast(0L) else 0L
+    val pendingSeekFraction = if (belongsToTrack) progress.pendingSeekFraction else null
+
+    // Пока идёт жест, показываем позицию жеста и НЕ даём секундным обновлениям
+    // прогресса дёргать полосу. Seek отправляется один раз в конце жеста.
+    var dragFraction by remember(trackUri) { mutableStateOf<Float?>(null) }
+    val currentDrag = dragFraction
+    val liveFraction = when {
+        currentDrag != null -> currentDrag
+        durationMs > 0L -> (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        pendingSeekFraction != null -> pendingSeekFraction
+        else -> 0f
+    }
+
+    // Тикер живёт строго в этом листе: обновляется только полоса seek.
+    LaunchedEffect(lifecycleOwner, isPlaying, trackUri, durationMs, pendingSeekFraction) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                viewModel.refreshPlaybackPosition()
+                if (!isPlaying && durationMs > 0L && pendingSeekFraction == null) break
+                delay(1000L)
+            }
+        }
+    }
+
+    MiniPlayerSeekBar(
+        fraction = liveFraction,
+        onValueChange = { dragFraction = it },
+        onValueChangeFinished = {
+            dragFraction?.let { viewModel.onSeekFraction(it) }
+            dragFraction = null
+        }
+    )
+}
+
 /**
  * Тонкая интерактивная полоса seek (часть 4): Material 3 [Slider] с кастомной
  * дорожкой и бегунком.
@@ -407,22 +503,30 @@ private fun MiniPlayerSeekBar(
         },
         track = { sliderState ->
             // Material 3 Slider измеряет дорожку между центрами бегунка
-            // (ширина слайдера минус ширина бегунка), поэтому активная часть
-            // ровно заканчивается в центре бегунка без ручных поправок.
-            Box(
+            // (ширина слайдера минус ширина бегунка). Рисуем в Canvas напрямую,
+            // чтобы каждый тик/пиксель перетаскивания не запускал layout-проход.
+            Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(dimens.miniPlayerProgressHeight)
-                    .clip(RoundedCornerShape(dimens.radiusPill))
-                    .background(trackColor)
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(sliderState.coercedValueAsFraction)
-                        .fillMaxHeight()
-                        .clip(RoundedCornerShape(dimens.radiusPill))
-                        .background(activeColor)
+                val radius = size.height / 2f
+                val corner = CornerRadius(radius, radius)
+                drawRoundRect(
+                    color = trackColor,
+                    topLeft = Offset.Zero,
+                    size = size,
+                    cornerRadius = corner
                 )
+                val activeWidth = (size.width * sliderState.coercedValueAsFraction.coerceIn(0f, 1f))
+                if (activeWidth > 0f) {
+                    drawRoundRect(
+                        color = activeColor,
+                        topLeft = Offset.Zero,
+                        size = Size(activeWidth, size.height),
+                        cornerRadius = corner
+                    )
+                }
             }
         }
     )

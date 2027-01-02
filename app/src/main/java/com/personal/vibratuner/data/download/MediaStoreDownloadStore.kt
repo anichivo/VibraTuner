@@ -1,20 +1,17 @@
 package com.personal.vibratuner.data.download
 
+import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
+import com.personal.vibratuner.core.platform.PlatformCompat
 import java.io.OutputStream
-
-/** Запись, вставленная в MediaStore с `IS_PENDING = 1` и ждущая записи байтов. */
-data class PendingDownload(
-    val uri: Uri,
-    val fileName: String
-)
 
 /**
  * Публичные скачанные треки: **`Download/VibraTuner/`** (часть 2 раунда правок).
@@ -22,7 +19,7 @@ data class PendingDownload(
  * - Используется `MediaStore.Downloads` с `RELATIVE_PATH = "Download/VibraTuner/"`.
  *   Каталог создаётся системой при первой вставке — отдельное `mkdirs` не нужно.
  * - Разрешения на хранилище НЕ запрашиваются: приложение пишет только свои
- *   файлы в общую папку `Download` (scope storage, API 29+; minSdk 31).
+ *   файлы в общую папку `Download` (scoped storage, API 29+).
  * - Сначала строка вставляется с `IS_PENDING = 1`, затем в неё пишутся байты и
  *   только после успешной записи `IS_PENDING` снимается. Недописанная запись
  *   удаляется — другие приложения не видят «полуфайл».
@@ -31,18 +28,78 @@ data class PendingDownload(
  * - Все ошибки MediaStore логируются и не бросаются наружу: недоступный файл
  *   просто означает «играем из сети/пропускаем».
  */
-class MediaStoreDownloadStore(private val context: Context) : DownloadedFileLayer {
+class MediaStoreDownloadStore(
+    private val context: Context,
+    private val collection: Uri,
+    private val relativePath: String = RELATIVE_PATH
+) : DownloadedFileLayer {
 
     private val cacheLock = Any()
 
     /** fileName -> content Uri; `null` — проверено, файла нет. */
     private val uriCache = HashMap<String, Uri?>()
 
+    /**
+     * Однократный снимок опубликованных файлов папки приложения (displayName -> Uri),
+     * устраняющий серию из десятков одиночных запросов MediaStore при открытии экранов.
+     */
+    private var indexedPublishedRows: List<Pair<String, Uri>>? = null
+
+    /** Монотонный счётчик мутаций кеша: не даёт устаревшему find() перетереть delete(). */
+    private var cacheVersion = 0L
+
+    /** Опубликованный файл в папке приложения (для управления памятью). */
+    data class PublishedFile(
+        val displayName: String,
+        val uri: Uri,
+        val sizeBytes: Long
+    )
+
+    /** Все опубликованные файлы в целевой папке с их размерами. */
+    fun listPublishedFiles(): List<PublishedFile> = queryPublishedFilesInOurFolder().orEmpty()
+
+    /** Удаляет конкретный файл MediaStore по его content URI и инвалидирует кеш. */
+    fun deleteByUri(uri: Uri): Boolean {
+        val deleted = deleteUri(uri)
+        if (deleted) {
+            synchronized(cacheLock) {
+                cacheVersion++
+                uriCache.clear()
+                indexedPublishedRows = null
+            }
+        }
+        return deleted
+    }
+
     /** Существующий опубликованный файл для https-URL (или `null`). */
     fun find(url: String): Uri? {
         val fileName = TrackDownloadStore.fileNameFor(url) ?: return null
-        synchronized(cacheLock) {
+        val versionBeforeQuery = synchronized(cacheLock) {
             if (uriCache.containsKey(fileName)) return uriCache[fileName]
+            val indexed = indexedPublishedRows
+            if (indexed != null) {
+                val found = indexed
+                    .firstOrNull { TrackDownloadStore.isSameFileName(it.first, fileName) }
+                    ?.second
+                uriCache[fileName] = found
+                return found
+            }
+            cacheVersion
+        }
+        val folderSnapshot = queryPublishedInOurFolder()
+        if (folderSnapshot != null) {
+            val found = folderSnapshot
+                .firstOrNull { TrackDownloadStore.isSameFileName(it.first, fileName) }
+                ?.second
+            synchronized(cacheLock) {
+                val known = uriCache[fileName]
+                if (known != null) return known
+                if (cacheVersion == versionBeforeQuery) {
+                    indexedPublishedRows = folderSnapshot
+                    uriCache[fileName] = found
+                }
+                return found
+            }
         }
         val rows = queryRows(fileName)
         val found = rows
@@ -54,14 +111,35 @@ class MediaStoreDownloadStore(private val context: Context) : DownloadedFileLaye
             if (known != null) return known
             // Сбой запроса не означает «файла нет»: не кешируем ложное отсутствие.
             if (rows == null) return null
-            uriCache[fileName] = found
+            // Если во время запроса была мутация (delete/discard/publish), не кешируем
+            // потенциально устаревший снимок.
+            if (cacheVersion == versionBeforeQuery) {
+                uriCache[fileName] = found
+            }
             return found
         }
     }
 
     /** Вставляет запись `IS_PENDING = 1`; `null` — не удалось/URL не скачивается. */
-    fun insertPending(url: String): PendingDownload? {
+    internal fun insertPending(url: String): PendingDownload? {
         val fileName = TrackDownloadStore.fileNameFor(url) ?: return null
+        return insertNamedPending(fileName)
+    }
+
+    internal fun findPublishedByUri(uri: String): Uri? {
+        val id = Uri.parse(uri).lastPathSegment?.toLongOrNull() ?: return null
+        val rows = queryPublishedFilesInOurFolder("${MediaStore.Downloads._ID} = ?", id.toString())
+        return checkNotNull(rows).firstOrNull { it.uri.toString() == uri }?.uri
+    }
+
+    internal fun findPublishedByStem(stem: String): Uri? {
+        val rows = queryPublishedFilesInOurFolder("${MediaStore.Downloads.DISPLAY_NAME} LIKE ?", "$stem%")
+        return checkNotNull(rows).firstOrNull {
+            TrackDownloadStore.isSameFileName(it.displayName, "$stem.${it.displayName.substringAfterLast('.')}")
+        }?.uri
+    }
+
+    internal fun insertNamedPending(fileName: String): MediaStorePending? {
         // Недописанная запись прошлого запуска (например, процесс убили) с тем же
         // DISPLAY_NAME заставляет MediaStore выдать новому файлу имя «… (1).mp3».
         // Удаляем такие хвосты ДО вставки, чтобы имя оставалось предсказуемым.
@@ -69,16 +147,16 @@ class MediaStoreDownloadStore(private val context: Context) : DownloadedFileLaye
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, fileName)
             put(MediaStore.Downloads.MIME_TYPE, TrackDownloadStore.mimeTypeFor(fileName))
-            put(MediaStore.Downloads.RELATIVE_PATH, RELATIVE_PATH)
+            put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
             put(MediaStore.Downloads.IS_PENDING, 1)
         }
         return try {
-            val uri = context.contentResolver.insert(downloadsCollection(), values)
+            val uri = context.contentResolver.insert(collection, values)
             if (uri == null) {
                 Log.w(TAG, "MediaStore не создал запись для $fileName")
                 null
             } else {
-                PendingDownload(uri = uri, fileName = fileName)
+                MediaStorePending(uri, fileName)
             }
         } catch (e: Exception) {
             Log.w(TAG, "Ошибка вставки в MediaStore ($fileName): ${e.message}")
@@ -86,16 +164,20 @@ class MediaStoreDownloadStore(private val context: Context) : DownloadedFileLaye
         }
     }
 
-    /** Поток для записи байтов в ожидающую запись; `null` — открыть не удалось. */
-    fun openOutput(pending: PendingDownload): OutputStream? = try {
-        context.contentResolver.openOutputStream(pending.uri)
-    } catch (e: Exception) {
-        Log.w(TAG, "Не удалось открыть файл MediaStore (${pending.fileName}): ${e.message}")
-        null
+    internal inner class MediaStorePending(val uri: Uri, val fileName: String) : PendingDownload {
+        override fun openOutput(): OutputStream? = try {
+            context.contentResolver.openOutputStream(uri)
+        } catch (e: Exception) {
+            Log.w(TAG, "Не удалось открыть файл MediaStore ($fileName): ${e.message}")
+            null
+        }
+
+        override fun publish() = publish(this)
+        override fun discard() = discard(this)
     }
 
     /** Публикует полностью записанный файл (`IS_PENDING = 0`). */
-    fun publish(pending: PendingDownload): Boolean {
+    private fun publish(pending: MediaStorePending): Boolean {
         return try {
             val updated = context.contentResolver.update(
                 pending.uri,
@@ -104,7 +186,11 @@ class MediaStoreDownloadStore(private val context: Context) : DownloadedFileLaye
                 null
             )
             if (updated > 0) {
-                synchronized(cacheLock) { uriCache[pending.fileName] = pending.uri }
+                synchronized(cacheLock) {
+                    cacheVersion++
+                    uriCache[pending.fileName] = pending.uri
+                    indexedPublishedRows = null
+                }
                 true
             } else {
                 Log.w(TAG, "MediaStore не подтвердил публикацию ${pending.fileName}")
@@ -117,9 +203,13 @@ class MediaStoreDownloadStore(private val context: Context) : DownloadedFileLaye
     }
 
     /** Удаляет недописанную запись (вызывать при любой ошибке загрузки). */
-    fun discard(pending: PendingDownload) {
+    private fun discard(pending: MediaStorePending) {
         if (deleteUri(pending.uri)) {
-            synchronized(cacheLock) { uriCache.remove(pending.fileName) }
+            synchronized(cacheLock) {
+                cacheVersion++
+                uriCache.remove(pending.fileName)
+                indexedPublishedRows = null
+            }
             Log.i(TAG, "Удалена недописанная запись MediaStore: ${pending.fileName}")
         }
     }
@@ -145,14 +235,22 @@ class MediaStoreDownloadStore(private val context: Context) : DownloadedFileLaye
         val rows = queryRows(fileName)
         if (rows.isNullOrEmpty()) {
             // Запрос не удался или записей нет — кеш в любом случае инвалидируем.
-            synchronized(cacheLock) { uriCache.remove(fileName) }
+            synchronized(cacheLock) {
+                cacheVersion++
+                uriCache.remove(fileName)
+                indexedPublishedRows = null
+            }
             return false
         }
         var deleted = 0
         rows.forEach { row ->
             if (deleteUri(row.uri)) deleted++
         }
-        synchronized(cacheLock) { uriCache.remove(fileName) }
+        synchronized(cacheLock) {
+            cacheVersion++
+            uriCache.remove(fileName)
+            indexedPublishedRows = null
+        }
         Log.i(
             TAG,
             "Удаление $fileName: записей ${rows.size}, удалено $deleted"
@@ -182,24 +280,7 @@ class MediaStoreDownloadStore(private val context: Context) : DownloadedFileLaye
      */
     fun durationMs(url: String): Long {
         val uri = find(url) ?: return 0L
-        val retriever = MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(context, uri)
-            retriever
-                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull()
-                ?.takeIf { it > 0L }
-                ?: 0L
-        } catch (e: Exception) {
-            Log.w(TAG, "Не удалось прочитать длительность файла ($url): ${e.message}")
-            0L
-        } finally {
-            try {
-                retriever.release()
-            } catch (e: Exception) {
-                Log.w(TAG, "Ошибка освобождения MediaMetadataRetriever: ${e.message}")
-            }
-        }
+        return readMediaDurationMs(TAG, "($url)") { setDataSource(context, uri) }
     }
 
     /** Удаляет только недописанные записи с этим именем (хвосты прошлых запусков). */
@@ -211,7 +292,11 @@ class MediaStoreDownloadStore(private val context: Context) : DownloadedFileLaye
         pending.forEach { row ->
             if (deleteUri(row.uri)) deleted++
         }
-        synchronized(cacheLock) { uriCache.remove(fileName) }
+        synchronized(cacheLock) {
+            cacheVersion++
+            uriCache.remove(fileName)
+            indexedPublishedRows = null
+        }
         Log.i(
             TAG,
             "Удалено недописанных записей $fileName: $deleted из ${pending.size}"
@@ -236,7 +321,6 @@ class MediaStoreDownloadStore(private val context: Context) : DownloadedFileLaye
      * сбой MediaStore выдавался бы за успешное удаление.
      */
     private fun queryRows(fileName: String): List<DownloadRow>? = try {
-        val collection = downloadsCollection()
         val extension = fileName.substringAfterLast('.', "")
         val selection: String
         val arguments: Array<String>
@@ -249,8 +333,13 @@ class MediaStoreDownloadStore(private val context: Context) : DownloadedFileLaye
                 "${MediaStore.Downloads.DISPLAY_NAME} LIKE ?"
             arguments = arrayOf(fileName, "$stem%")
         }
+        // Запрашиваем также недописанные файлы прошлых загрузок для очистки.
+        val queryArgs = Bundle().apply {
+            putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+            putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, arguments)
+        }
         context.contentResolver.query(
-            collection,
+            PlatformCompat.includePendingDownloads(collection, queryArgs),
             arrayOf(
                 MediaStore.Downloads._ID,
                 MediaStore.Downloads.DISPLAY_NAME,
@@ -258,8 +347,7 @@ class MediaStoreDownloadStore(private val context: Context) : DownloadedFileLaye
                 MediaStore.Downloads.IS_PENDING,
                 MediaStore.Downloads.RELATIVE_PATH
             ),
-            selection,
-            arguments,
+            queryArgs,
             null
         )?.use { cursor ->
             val rows = mutableListOf<DownloadRow>()
@@ -280,10 +368,57 @@ class MediaStoreDownloadStore(private val context: Context) : DownloadedFileLaye
         null
     }
 
+    /**
+     * Однократное чтение всех опубликованных файлов в `Download/VibraTuner/`.
+     * Возвращает `null`, если провайдер отклонил запрос (тогда используется поштучный откат).
+     */
+    private fun queryPublishedInOurFolder(): List<Pair<String, Uri>>? =
+        queryPublishedFilesInOurFolder()?.map { it.displayName to it.uri }
+
+    private fun queryPublishedFilesInOurFolder(
+        selection: String = "${MediaStore.Downloads.RELATIVE_PATH} LIKE ?",
+        argument: String = "%$FOLDER_NAME%"
+    ): List<PublishedFile>? = try {
+        val queryArgs = Bundle().apply {
+            putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+            putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, arrayOf(argument))
+        }
+        context.contentResolver.query(
+            collection,
+            arrayOf(
+                MediaStore.Downloads._ID,
+                MediaStore.Downloads.DISPLAY_NAME,
+                MediaStore.Downloads.SIZE,
+                MediaStore.Downloads.IS_PENDING,
+                MediaStore.Downloads.RELATIVE_PATH
+            ),
+            queryArgs,
+            null
+        )?.use { cursor ->
+            val published = mutableListOf<PublishedFile>()
+            while (cursor.moveToNext()) {
+                val displayName = cursor.getString(1) ?: continue
+                val size = cursor.getLong(2)
+                val isPending = cursor.getInt(3) != 0
+                if (isPending || size <= 0L) continue
+                if (!isOurFolder(cursor.getString(4))) continue
+                published += PublishedFile(
+                    displayName = displayName,
+                    uri = ContentUris.withAppendedId(collection, cursor.getLong(0)),
+                    sizeBytes = size
+                )
+            }
+            published
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "Не удалось проиндексировать папку скачанных файлов: ${e.message}")
+        null
+    }
+
     /** Путь MediaStore принадлежит папке приложения (с завершающим слэшем или без). */
     private fun isOurFolder(relativePath: String?): Boolean {
         val actual = relativePath?.trimEnd('/') ?: return false
-        return actual == RELATIVE_PATH.trimEnd('/')
+        return actual == this.relativePath.trimEnd('/')
     }
 
     private fun deleteUri(uri: Uri): Boolean = try {
@@ -293,16 +428,43 @@ class MediaStoreDownloadStore(private val context: Context) : DownloadedFileLaye
         false
     }
 
-    private fun downloadsCollection(): Uri =
-        MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-
-    private companion object {
-        const val TAG = "MediaStoreDownload"
+    companion object {
+        private const val TAG = "MediaStoreDownload"
 
         /** Подпапка общей папки `Download`, куда складываются треки. */
-        const val FOLDER_NAME = "VibraTuner"
+        private const val FOLDER_NAME = "VibraTuner"
 
         /** Относительный путь в MediaStore: создаётся системой автоматически. */
-        val RELATIVE_PATH: String = "${Environment.DIRECTORY_DOWNLOADS}/$FOLDER_NAME/"
+        private val RELATIVE_PATH: String = "${Environment.DIRECTORY_DOWNLOADS}/$FOLDER_NAME/"
+        internal val YOUTUBE_PATH = "${RELATIVE_PATH}YouTube/"
+    }
+}
+
+/**
+ * Читает длительность локального аудиофайла через `MediaMetadataRetriever`.
+ * Возвращает `0L`, если источник недоступен, повреждён или не содержит длительности.
+ */
+internal fun readMediaDurationMs(
+    tag: String,
+    label: String,
+    configure: MediaMetadataRetriever.() -> Unit
+): Long {
+    val retriever = MediaMetadataRetriever()
+    return try {
+        retriever.configure()
+        retriever
+            .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+            ?.toLongOrNull()
+            ?.takeIf { it > 0L }
+            ?: 0L
+    } catch (e: Exception) {
+        Log.w(tag, "Не удалось прочитать длительность файла $label: ${e.message}")
+        0L
+    } finally {
+        try {
+            retriever.release()
+        } catch (e: Exception) {
+            Log.w(tag, "Ошибка освобождения MediaMetadataRetriever: ${e.message}")
+        }
     }
 }

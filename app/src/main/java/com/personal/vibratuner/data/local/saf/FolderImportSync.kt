@@ -1,6 +1,7 @@
 package com.personal.vibratuner.data.local.saf
 
 import com.personal.vibratuner.data.local.db.TrackEntity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -17,12 +18,12 @@ interface SavedFolderStore {
     suspend fun saveFolder(uri: String?)
 }
 
-/** Доступ к сохранённой папке и её сканирование (реализация — SAF/DocumentFile). */
+/** Доступ к сохранённой папке и её сканирование через SAF. */
 interface SavedFolderScanner {
     fun hasReadPermission(treeUri: String): Boolean
 
     /**
-     * Рекурсивно читает папку и возвращает треки. Может бросить исключение:
+     * Возвращает URI и имена без чтения аудиофайлов. Может бросить исключение:
      * [FolderImportSync] логирует сбой и не падает.
      */
     fun scan(treeUri: String): List<TrackEntity>
@@ -92,7 +93,8 @@ class FolderImportSync(
 
     private val mutex = Mutex()
 
-    /** Время последнего НАЧАТОГО прохода (наносекунды монотонных часов). */
+    /** Начало прохода, после успешного чтения обновляется временем завершения. */
+    @Volatile
     private var lastScanAtNanos = Long.MIN_VALUE
 
     /** Сообщение о потерянном доступе показываем один раз до нового выбора папки. */
@@ -119,13 +121,17 @@ class FolderImportSync(
     suspend fun rememberFolder(treeUri: String) {
         val normalized = treeUri.trim()
         if (normalized.isEmpty()) return
-        try {
-            savedFolder.saveFolder(normalized)
-            permissionLostReported = false
-            _event.value = null
-            logger("Папка импорта сохранена для автосканирования", null)
-        } catch (e: Exception) {
-            logger("Не удалось сохранить папку импорта", e)
+        mutex.withLock {
+            try {
+                savedFolder.saveFolder(normalized)
+                permissionLostReported = false
+                _event.value = null
+                logger("Папка импорта сохранена для автосканирования", null)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger("Не удалось сохранить папку импорта", e)
+            }
         }
     }
 
@@ -142,6 +148,8 @@ class FolderImportSync(
         scope.launch {
             try {
                 scanSaved(reason)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 logger("Автосканирование папки ($reason) не выполнено", e)
             }
@@ -155,6 +163,8 @@ class FolderImportSync(
     suspend fun scanSaved(reason: String): FolderScanOutcome = mutex.withLock {
         val folder = try {
             savedFolder.savedFolder()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             logger("Не удалось прочитать сохранённую папку импорта", e)
             return@withLock FolderScanOutcome.Failed
@@ -171,19 +181,25 @@ class FolderImportSync(
 
         val hasPermission = try {
             scanner.hasReadPermission(folder)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            // Временный сбой проверки (Binder/ContentResolver) не означает отзыв доступа:
+            // папку не забываем, попробуем на следующем запуске.
             logger("Не удалось проверить доступ к папке импорта", e)
-            false
+            return@withLock FolderScanOutcome.Failed
         }
         if (!hasPermission) {
-            return@withLock permissionLost(folder, reason, error = null)
+            return@withLock permissionLost(reason, error = null)
         }
 
         val tracks = try {
             scanner.scan(folder)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: SecurityException) {
             // Доступ пропал между проверкой и сканированием.
-            return@withLock permissionLost(folder, reason, e)
+            return@withLock permissionLost(reason, e)
         } catch (e: Exception) {
             logger("Не удалось прочитать папку импорта ($reason)", e)
             return@withLock FolderScanOutcome.Failed
@@ -191,10 +207,15 @@ class FolderImportSync(
 
         val result = try {
             inserter.insertNew(tracks)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             logger("Не удалось добавить новые треки из папки ($reason)", e)
             return@withLock FolderScanOutcome.Failed
         }
+        // Если провайдер отвечал дольше интервала, накопившиеся за время
+        // чтения запросы не должны сразу же повторять полный обход.
+        markScannedNow()
         val added = result?.added ?: 0
         if (added <= 0) {
             logger(
@@ -211,7 +232,6 @@ class FolderImportSync(
 
     /** Потерянный доступ: лог, забыть URI (иначе сканирование бессмысленно), событие. */
     private suspend fun permissionLost(
-        folder: String,
         reason: String,
         error: Throwable?
     ): FolderScanOutcome {
@@ -222,6 +242,8 @@ class FolderImportSync(
         )
         try {
             savedFolder.saveFolder(null)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             logger("Не удалось забыть недоступную папку импорта", e)
         }

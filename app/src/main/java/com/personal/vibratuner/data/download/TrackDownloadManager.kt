@@ -1,9 +1,9 @@
 package com.personal.vibratuner.data.download
 
-import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
+import androidx.core.net.toUri
 import com.personal.vibratuner.core.network.ConnectionErrorClassifier
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -135,8 +135,8 @@ sealed interface TrackDownloadEvent {
 }
 
 /**
- * Скачивание треков плейлистов (часть 3 правок; с части 2 того раунда —
- * в общую папку `Download/VibraTuner/`).
+ * Скачивание треков в `Download/VibraTuner/` на Android 10+ или в файлы
+ * приложения на Android 9 без дополнительных разрешений на хранилище.
  *
  * Скачивание ТОЛЬКО РУЧНОЕ (этап «каталог»): кнопка «Скачать» на экране
  * плейлиста — локального или каталога «От автора» (его можно скачать, не
@@ -169,7 +169,7 @@ sealed interface TrackDownloadEvent {
  */
 class TrackDownloadManager(
     private val store: TrackDownloadStore,
-    private val publicStore: MediaStoreDownloadStore,
+    private val publicStore: MediaStoreDownloadStore?,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     /**
      * Сохранение самостоятельного скачанного трека в библиотеке (Stage 2).
@@ -212,8 +212,15 @@ class TrackDownloadManager(
     /** Активные задания: один плейлист (ключ) — одно задание. */
     private val jobs = ConcurrentHashMap<Long, Job>()
 
+    /** Набор скачиваемых URL каждого активного задания плейлиста (для отмены при удалении). */
+    private val playlistJobUrls = ConcurrentHashMap<Long, Set<String>>()
+
+    /** Сериализует запуск, отмену и подбор заданий плейлистов. */
+    private val jobsMutex = Mutex()
+
     /** Активные одиночные загрузки: один URL — одно задание (без дублей). */
     private val singleTrackJobs = ConcurrentHashMap<String, Job>()
+    private val singleTrackLock = Any()
 
     /** Файлы качаются строго по одному: без дублей одного URL из разных плейлистов. */
     private val downloadMutex = Mutex()
@@ -223,7 +230,7 @@ class TrackDownloadManager(
      * результата и один повтор. Слои — публичная `Download/VibraTuner/`
      * (MediaStore) и прежние приватные файлы в `filesDir/downloads`.
      */
-    private val fileCleaner = DownloadedFilesCleaner(listOf(publicStore, store))
+    private val fileCleaner = DownloadedFilesCleaner(listOfNotNull(publicStore, store))
 
     /**
      * Длительности локальных файлов по https-URL (Stage 3). Чтение
@@ -233,16 +240,76 @@ class TrackDownloadManager(
     private val durationCache = ConcurrentHashMap<String, Long>()
 
     /**
+     * Кеш признака «файл скачан» по URL для мгновенного первого кадра экранов
+     * без IO на главном потоке. Очищается при каждом изменении [fileGeneration].
+     */
+    private val downloadedStatusCache = ConcurrentHashMap<String, Boolean>()
+
+    private fun bumpFileGeneration() {
+        downloadedStatusCache.clear()
+        _fileGeneration.update { it + 1L }
+    }
+
+    /**
      * Uri для воспроизведения локальной копии: сначала публичный
      * `Download/VibraTuner/` (content Uri), затем файл прошлой версии
      * (`filesDir/downloads`). `null` — локальной копии нет, играем из сети.
      */
     fun playbackUri(url: String): Uri? =
-        publicStore.find(url) ?: store.existingFile(url)?.let { Uri.fromFile(it) }
+        publicStore?.find(url) ?: store.existingFile(url)?.toUri()
 
-    /** Уже скачан ли файл трека: публичная копия или устаревший приватный файл. */
+    private fun hasCurrentCopy(url: String): Boolean =
+        if (publicStore != null) publicStore.find(url) != null else store.existingFile(url) != null
+
+    /** Уже скачан ли файл трека в общую папку или в файлы приложения. */
     fun isFileDownloaded(url: String): Boolean =
-        publicStore.find(url) != null || store.existingFile(url) != null
+        publicStore?.find(url) != null || store.existingFile(url) != null
+
+    /** Все скачанные файлы каталога (публичные и устаревшие приватные) для экрана «Память». */
+    data class StoredFileEntry(
+        val displayName: String,
+        val sizeBytes: Long,
+        val publicUri: Uri? = null,
+        val privateFile: File? = null
+    )
+
+    /** Снимок всех готовых скачанных файлов каталога и их размеров на устройстве. */
+    suspend fun listStoredFiles(): List<StoredFileEntry> = withContext(Dispatchers.IO) {
+        val result = ArrayList<StoredFileEntry>()
+        publicStore?.listPublishedFiles()?.forEach { file ->
+            result += StoredFileEntry(
+                displayName = file.displayName,
+                sizeBytes = file.sizeBytes,
+                publicUri = file.uri
+            )
+        }
+        store.listFiles().forEach { file ->
+            result += StoredFileEntry(
+                displayName = file.name,
+                sizeBytes = file.length(),
+                privateFile = file
+            )
+        }
+        result
+    }
+
+    /** Удаляет конкретные скачанные файлы каталога (например, «осиротевшие» без привязки к URL). */
+    suspend fun deleteStoredFiles(entries: Collection<StoredFileEntry>) {
+        if (entries.isEmpty()) return
+        withContext(NonCancellable + Dispatchers.IO) {
+            downloadMutex.withLock {
+                entries.forEach { entry ->
+                    entry.publicUri?.let { uri -> publicStore?.deleteByUri(uri) }
+                    entry.privateFile?.let { file -> if (file.exists()) file.delete() }
+                }
+            }
+            bumpFileGeneration()
+        }
+    }
+
+    /** Мгновенная проверка по кешу памяти (без IO): для первого кадра UI. */
+    fun cachedDownloadedUris(urls: Collection<String>): Set<String> =
+        urls.filterTo(mutableSetOf()) { downloadedStatusCache[it] == true }
 
     /**
      * Какие из [urls] уже лежат на устройстве. Читает MediaStore, поэтому
@@ -250,7 +317,16 @@ class TrackDownloadManager(
      */
     suspend fun downloadedUris(urls: Collection<String>): Set<String> =
         withContext(Dispatchers.IO) {
-            urls.filterTo(mutableSetOf()) { isFileDownloaded(it) }
+            val generation = _fileGeneration.value
+            val result = mutableSetOf<String>()
+            for (url in urls) {
+                val downloaded = isFileDownloaded(url)
+                if (_fileGeneration.value == generation) {
+                    downloadedStatusCache[url] = downloaded
+                }
+                if (downloaded) result += url
+            }
+            result
         }
 
     /**
@@ -266,7 +342,7 @@ class TrackDownloadManager(
     fun localDurationMs(url: String): Long {
         val key = url.trim()
         durationCache[key]?.let { return it }
-        val fromPublic = publicStore.durationMs(key)
+        val fromPublic = publicStore?.durationMs(key) ?: 0L
         val duration = if (fromPublic > 0L) {
             fromPublic
         } else {
@@ -288,7 +364,7 @@ class TrackDownloadManager(
             val result = HashMap<String, Long>()
             urls.map { it.trim() }
                 .distinct()
-                .filter { TrackDownloadStore.fileNameFor(it) != null }
+                .filter(PlaylistDownloadKeys::isDownloadable)
                 .forEach { url ->
                     try {
                         val duration = localDurationMs(url)
@@ -303,26 +379,8 @@ class TrackDownloadManager(
         }
 
     /** Длительность приватного (устаревшего) файла; 0 при любой ошибке. */
-    private fun readFileDurationMs(file: File): Long {
-        val retriever = MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(file.absolutePath)
-            retriever
-                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull()
-                ?.takeIf { it > 0L }
-                ?: 0L
-        } catch (e: Exception) {
-            Log.w(TAG, "Не удалось прочитать длительность файла ${file.name}: ${e.message}")
-            0L
-        } finally {
-            try {
-                retriever.release()
-            } catch (e: Exception) {
-                Log.w(TAG, "Ошибка освобождения MediaMetadataRetriever: ${e.message}")
-            }
-        }
-    }
+    private fun readFileDurationMs(file: File): Long =
+        readMediaDurationMs(TAG, file.name) { setDataSource(file.absolutePath) }
 
     /**
      * Скачивает ОДИН трек каталога в существующую папку `Download/VibraTuner/`
@@ -338,71 +396,75 @@ class TrackDownloadManager(
      */
     fun downloadTrack(track: DownloadableTrack) {
         val url = track.url.trim()
-        if (TrackDownloadStore.fileNameFor(url) == null) {
+        if (!PlaylistDownloadKeys.isDownloadable(url)) {
             Log.w(TAG, "Трек не скачивается (не https-адрес): $url")
             return
         }
-        if (singleTrackJobs[url]?.isActive == true) {
-            Log.i(TAG, "Трек уже скачивается, повтор не запускается: $url")
-            return
-        }
-        // Индикатор появляется сразу, ещё до обращения к сети.
-        _trackStates.update { it + (url to SingleTrackDownloadState(url = url, isRunning = true)) }
-        val job = scope.launch(start = CoroutineStart.LAZY) {
-            try {
-                // Сбой соединения отличается от прочих ошибок: для него есть
-                // отдельное короткое сообщение (см. ConnectionErrorClassifier).
-                var connectionError = false
-                val downloaded = downloadOne(
-                    url = url,
-                    onProgress = { bytes, totalBytes ->
-                        val running = SingleTrackDownloadState(
-                            url = url,
-                            isRunning = true,
-                            bytes = bytes,
-                            totalBytes = totalBytes
-                        )
-                        _trackStates.update { states -> states + (url to running) }
-                    },
-                    onConnectionError = { connectionError = true }
-                )
-                if (!downloaded) {
-                    Log.w(TAG, "Трек не скачан: $url")
-                    _trackStates.update { it - url }
-                    _events.tryEmit(
-                        if (connectionError) {
-                            TrackDownloadEvent.ConnectionFailed
-                        } else {
-                            TrackDownloadEvent.Failed(url)
-                        }
-                    )
-                    return@launch
-                }
-                // Stage 3: длительность берём из САМОГО файла — необязательное
-                // поле `duration` манифеста может отсутствовать, и тогда строка
-                // библиотеки оставалась без длительности навсегда. Значение из
-                // файла достовернее манифеста; если файл не читается — прежнее.
-                val fileDurationMs = withContext(Dispatchers.IO) { localDurationMs(url) }
-                persistStandaloneTrack(
-                    track.copy(
-                        url = url,
-                        durationMs = if (fileDurationMs > 0L) fileDurationMs else track.durationMs
-                    )
-                )
-                _trackStates.update { it + (url to SingleTrackDownloadState(url = url, isDone = true)) }
-                Log.i(TAG, "Трек скачан и сохранён в библиотеке: $url")
-            } catch (e: CancellationException) {
-                _trackStates.update { it - url }
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Ошибка загрузки трека ($url): ${e.message}")
-                _trackStates.update { it - url }
-                _events.tryEmit(TrackDownloadEvent.Failed(url))
-            } finally {
-                singleTrackJobs.remove(url)
+        val job = synchronized(singleTrackLock) {
+            if (singleTrackJobs[url]?.isActive == true) {
+                Log.i(TAG, "Трек уже скачивается, повтор не запускается: $url")
+                return
             }
+            // Индикатор появляется сразу, ещё до обращения к сети.
+            _trackStates.update { it + (url to SingleTrackDownloadState(url = url, isRunning = true)) }
+            val created = scope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    // Сбой соединения отличается от прочих ошибок: для него есть
+                    // отдельное короткое сообщение (см. ConnectionErrorClassifier).
+                    var connectionError = false
+                    val downloaded = downloadOne(
+                        url = url,
+                        onProgress = { bytes, totalBytes ->
+                            val running = SingleTrackDownloadState(
+                                url = url,
+                                isRunning = true,
+                                bytes = bytes,
+                                totalBytes = totalBytes
+                            )
+                            _trackStates.update { states -> states + (url to running) }
+                        },
+                        onConnectionError = { connectionError = true }
+                    )
+                    if (!downloaded) {
+                        Log.w(TAG, "Трек не скачан: $url")
+                        _trackStates.update { it - url }
+                        _events.tryEmit(
+                            if (connectionError) {
+                                TrackDownloadEvent.ConnectionFailed
+                            } else {
+                                TrackDownloadEvent.Failed(url)
+                            }
+                        )
+                        return@launch
+                    }
+                    // Stage 3: длительность берём из САМОГО файла — необязательное
+                    // поле `duration` манифеста может отсутствовать, и тогда строка
+                    // библиотеки оставалась без длительности навсегда. Значение из
+                    // файла достовернее манифеста; если файл не читается — прежнее.
+                    val fileDurationMs = withContext(Dispatchers.IO) { localDurationMs(url) }
+                    persistStandaloneTrack(
+                        track.copy(
+                            url = url,
+                            durationMs = if (fileDurationMs > 0L) fileDurationMs else track.durationMs
+                        )
+                    )
+                    _trackStates.update { it + (url to SingleTrackDownloadState(url = url, isDone = true)) }
+                    Log.i(TAG, "Трек скачан и сохранён в библиотеке: $url")
+                } catch (e: CancellationException) {
+                    _trackStates.update { it - url }
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Ошибка загрузки трека ($url): ${e.message}")
+                    _trackStates.update { it - url }
+                    _events.tryEmit(TrackDownloadEvent.Failed(url))
+                } finally {
+                    val self = coroutineContext[Job]
+                    if (self != null) singleTrackJobs.remove(url, self)
+                }
+            }
+            singleTrackJobs[url] = created
+            created
         }
-        singleTrackJobs[url] = job
         job.start()
     }
 
@@ -438,15 +500,25 @@ class TrackDownloadManager(
      * из главного потока, UI не блокируется.
      */
     suspend fun startPlaylistDownload(playlistId: Long, trackUris: List<String>) {
-        jobs.remove(playlistId)?.cancelAndJoin()
-        // Новая попытка (в том числе «Повторить» после ошибки): старый статус
-        // «ошибка/готово» снимается, пока идёт проверка файлов.
-        _states.update { it - playlistId }
-        val job = scope.launch(start = CoroutineStart.LAZY) {
-            prepareAndDownload(playlistId, trackUris)
+        jobsMutex.withLock {
+            playlistJobUrls.remove(playlistId)
+            jobs.remove(playlistId)?.cancelAndJoin()
+            // Новая попытка (в том числе «Повторить» после ошибки): старый статус
+            // «ошибка/готово» снимается, пока идёт проверка файлов.
+            _states.update { it - playlistId }
+            val normalizedUrls = trackUris
+                .map { it.trim() }
+                .filter(PlaylistDownloadKeys::isDownloadable)
+                .toSet()
+            val job = scope.launch(start = CoroutineStart.LAZY) {
+                prepareAndDownload(playlistId, trackUris)
+            }
+            jobs[playlistId] = job
+            if (normalizedUrls.isNotEmpty()) {
+                playlistJobUrls[playlistId] = normalizedUrls
+            }
+            job.start()
         }
-        jobs[playlistId] = job
-        job.start()
     }
 
     /**
@@ -456,8 +528,11 @@ class TrackDownloadManager(
      * (это делает `downloadOne` в своём `finally`), а прогресс не «завис» в UI.
      */
     suspend fun cancelPlaylist(playlistId: Long) {
-        jobs.remove(playlistId)?.cancelAndJoin()
-        _states.update { it - playlistId }
+        jobsMutex.withLock {
+            playlistJobUrls.remove(playlistId)
+            jobs.remove(playlistId)?.cancelAndJoin()
+            _states.update { it - playlistId }
+        }
     }
 
     /**
@@ -487,7 +562,19 @@ class TrackDownloadManager(
             // Stage 3: длительность удалённого файла больше не актуальна.
             trackUris.forEach { url -> durationCache.remove(url.trim()) }
             // Признак «уже на устройстве» у оставшихся треков перечитывается.
-            _fileGeneration.update { it + 1L }
+            bumpFileGeneration()
+        }
+    }
+
+    /** Одна команда из библиотеки или плейлиста. Записи в БД остаются на месте. */
+    suspend fun deleteDownloadedTrack(uri: String, title: String) {
+        if (!PlaylistDownloadKeys.isDownloadable(uri)) return
+        try {
+            deleteDownloadedTracks(listOf(uri))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Не удалось удалить файл трека «$title»: ${e.message}")
         }
     }
 
@@ -515,24 +602,39 @@ class TrackDownloadManager(
         withContext(NonCancellable + Dispatchers.IO) {
             val urls = trackUris
                 .map { it.trim() }
-                .filter { TrackDownloadStore.fileNameFor(it) != null }
+                .filter(PlaylistDownloadKeys::isDownloadable)
                 .distinct()
             if (urls.isEmpty()) {
                 Log.i(TAG, "Удаление из памяти: нет скачиваемых https-треков, файлы не трогаю")
                 return@withContext
             }
             // Недописанный файл нельзя «воскресить» после удаления: сначала
-            // останавливаем активные одиночные загрузки этих URL.
-            urls.forEach { url ->
-                singleTrackJobs[url]?.cancelAndJoin()
+            // останавливаем активные одиночные и плейлистные загрузки этих URL.
+            val urlSet = urls.toSet()
+            val singleJobsToCancel = synchronized(singleTrackLock) {
+                urls.mapNotNull { url -> singleTrackJobs.remove(url) }
             }
-            deleteDownloadedFiles(urls)
-            _trackStates.update { states -> states - urls.toSet() }
+            singleJobsToCancel.forEach { it.cancelAndJoin() }
+            val playlistJobsToCancel = jobsMutex.withLock {
+                val matchedIds = playlistJobUrls.entries
+                    .filter { (_, jobUrls) -> jobUrls.any { it in urlSet } }
+                    .map { it.key }
+                matchedIds.mapNotNull { id ->
+                    playlistJobUrls.remove(id)
+                    _states.update { it - id }
+                    jobs.remove(id)
+                }
+            }
+            playlistJobsToCancel.forEach { it.cancelAndJoin() }
+            downloadMutex.withLock {
+                deleteDownloadedFiles(urls)
+            }
+            _trackStates.update { states -> states - urlSet }
             // Завершённые статусы плейлистов содержат устаревшее «скачано»:
             // идущие загрузки не трогаем, остальные UI пересчитает по файлам.
             _states.update { states -> states.filterValues { !it.isComplete } }
             try {
-                onDownloadedFilesDeleted?.invoke(urls.toSet())
+                onDownloadedFilesDeleted?.invoke(urlSet)
             } catch (e: Exception) {
                 Log.w(TAG, "Не удалось сообщить сервису об удалении файлов: ${e.message}")
             }
@@ -546,11 +648,11 @@ class TrackDownloadManager(
         try {
             downloadable = trackUris
                 .map { it.trim() }
-                .filter { TrackDownloadStore.fileNameFor(it) != null }
+                .filter(PlaylistDownloadKeys::isDownloadable)
                 .distinct()
             if (downloadable.isEmpty()) return
 
-            alreadyDownloaded = downloadable.count { publicStore.find(it) != null }
+            alreadyDownloaded = downloadable.count(::hasCurrentCopy)
             updateState(
                 playlistId = playlistId,
                 total = downloadable.size,
@@ -577,12 +679,14 @@ class TrackDownloadManager(
             }
         } finally {
             val self = coroutineContext[Job]
-            if (self != null) jobs.remove(playlistId, self)
+            if (self != null && jobs.remove(playlistId, self)) {
+                playlistJobUrls.remove(playlistId)
+            }
         }
     }
 
     private suspend fun downloadMissing(playlistId: Long, downloadable: List<String>) {
-        var completed = downloadable.count { publicStore.find(it) != null }
+        var completed = downloadable.count(::hasCurrentCopy)
         var consecutiveFailures = 0
         // Хотя бы один трек не скачался ИЗ-ЗА СЕТИ: по итогу задания уйдёт
         // одно событие с сообщением «Ошибка соединения…».
@@ -590,7 +694,7 @@ class TrackDownloadManager(
         try {
             for (url in downloadable) {
                 coroutineContext.ensureActive()
-                if (publicStore.find(url) != null) continue
+                if (hasCurrentCopy(url)) continue
                 // Прогресс внутри текущего файла: полоса показывает и завершённые
                 // треки, и долю байтов текущего, поэтому она движется в реальном
                 // времени, а не только после каждого трека.
@@ -630,7 +734,7 @@ class TrackDownloadManager(
             // Отмена (удаление плейлиста или новая попытка) статус не публикует:
             // состояние уже снято/перезаписано вызывающей стороной.
             if (currentCoroutineContext().isActive) {
-                val done = downloadable.count { publicStore.find(it) != null }
+                val done = downloadable.count(::hasCurrentCopy)
                 val failed = done < downloadable.size
                 updateState(
                     playlistId,
@@ -680,8 +784,7 @@ class TrackDownloadManager(
     }
 
     /**
-     * Один трек: запись сразу в публичную `Download/VibraTuner/` через MediaStore.
-     * Сначала вставляется строка `IS_PENDING = 1`, затем в неё пишутся байты и
+     * Сначала пишем в запись MediaStore с IS_PENDING или в файл .part на Android 9,
      * только после проверки длины запись публикуется. При любой ошибке (сеть,
      * HTTP-код, неверная длина, HTML вместо аудио, диск) запись удаляется, пишется
      * лог и возвращается `false`: остальные треки плейлиста продолжают качаться,
@@ -704,10 +807,12 @@ class TrackDownloadManager(
     ): Boolean = downloadMutex.withLock {
         withContext(Dispatchers.IO) {
             coroutineContext.ensureActive()
-            if (publicStore.find(url) != null) return@withContext true
-            val pending = publicStore.insertPending(url) ?: return@withContext false
+            if (hasCurrentCopy(url)) return@withContext true
+            val pending = (if (publicStore != null) publicStore.insertPending(url) else store.insertPending(url))
+                ?: return@withContext false
             var published = false
             var connection: HttpURLConnection? = null
+            var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
             try {
                 val opened = URI(url).toURL().openConnection()
                 if (opened !is HttpURLConnection) {
@@ -715,6 +820,13 @@ class TrackDownloadManager(
                     return@withContext false
                 }
                 connection = opened
+                // Разрываем сокет при отмене корутины, чтобы блокирующий read()
+                // не задерживал cancelAndJoin до истечения READ_TIMEOUT_MS.
+                cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) {
+                        runCatching { opened.disconnect() }
+                    }
+                }
                 opened.connectTimeout = CONNECT_TIMEOUT_MS
                 opened.readTimeout = READ_TIMEOUT_MS
                 opened.instanceFollowRedirects = true
@@ -739,16 +851,20 @@ class TrackDownloadManager(
                 // contentLengthLong = -1 для chunked-ответа: долю текущего файла
                 // в этом случае не показываем, полоса движется по трекам.
                 val totalBytes = expectedBytes.coerceAtLeast(0L)
-                val output = publicStore.openOutput(pending)
+                val output = try {
+                    pending.openOutput()
+                } catch (e: IOException) {
+                    throw LocalWriteException(e)
+                }
                 if (output == null) {
                     Log.w(
                         TAG,
-                        "Трек не скачан ($url): не удалось открыть файл в Download/VibraTuner"
+                        "Трек не скачан ($url): не удалось открыть файл для записи"
                     )
                     return@withContext false
                 }
-                val written = opened.inputStream.use { input ->
-                    output.use { out ->
+                val written = output.use { out ->
+                    opened.inputStream.use { input ->
                         val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
                         var totalWritten = 0L
                         var lastReportedAt = 0L
@@ -756,7 +872,11 @@ class TrackDownloadManager(
                             coroutineContext.ensureActive()
                             val read = input.read(buffer)
                             if (read < 0) break
-                            out.write(buffer, 0, read)
+                            try {
+                                out.write(buffer, 0, read)
+                            } catch (e: IOException) {
+                                throw LocalWriteException(e)
+                            }
                             totalWritten += read
                             val now = SystemClock.elapsedRealtime()
                             if (now - lastReportedAt >= PROGRESS_UPDATE_INTERVAL_MS) {
@@ -776,25 +896,29 @@ class TrackDownloadManager(
                     Log.w(TAG, "Трек не скачан ($url): $written из $expectedBytes байт")
                     return@withContext false
                 }
-                if (!publicStore.publish(pending)) {
+                if (!pending.publish()) {
                     Log.w(TAG, "Не удалось опубликовать скачанный трек ($url)")
                     return@withContext false
                 }
                 published = true
                 // Файл появился: UI перечитывает признак «уже на устройстве»
                 // (одиночная загрузка и загрузка плейлиста идут одним путём).
-                _fileGeneration.update { it + 1L }
+                bumpFileGeneration()
                 // Публичная копия готова: приватный файл прошлой версии больше
                 // не нужен (воспроизведение всё равно предпочитает публичный).
-                if (store.delete(url)) {
+                if (publicStore != null && store.delete(url)) {
                     Log.i(TAG, "Удалён прежний приватный файл: $url")
                 }
-                Log.i(TAG, "Трек скачан в Download/VibraTuner: $url ($written байт)")
+                Log.i(TAG, "Трек скачан: $url ($written байт)")
                 true
             } catch (e: CancellationException) {
                 // Отмена (удаление плейлиста/новый запуск) НИКОГДА не маскируется
                 // под ошибку загрузки: cancelAndJoin должен дождаться выхода.
                 throw e
+            } catch (e: LocalWriteException) {
+                // Сбой записи на диск (например, ENOSPC) — не сетевая ошибка.
+                Log.w(TAG, "Ошибка записи трека на диск ($url): ${e.cause?.message}")
+                false
             } catch (e: IOException) {
                 Log.w(TAG, "Трек не скачан ($url): ${e.message}")
                 if (ConnectionErrorClassifier.isConnectionError(cause = e)) onConnectionError()
@@ -804,7 +928,8 @@ class TrackDownloadManager(
                 if (ConnectionErrorClassifier.isConnectionError(cause = e)) onConnectionError()
                 false
             } finally {
-                if (!published) publicStore.discard(pending)
+                cancelHandle?.dispose()
+                if (!published) pending.discard()
                 try {
                     connection?.disconnect()
                 } catch (e: Exception) {
@@ -822,6 +947,9 @@ class TrackDownloadManager(
             !lower.contains("html") &&
             !lower.contains("json")
     }
+
+    /** Обёртка локального IOException при записи в файл, чтобы не путать с сетью. */
+    private class LocalWriteException(cause: IOException) : Exception(cause)
 
     private companion object {
         const val TAG = "TrackDownloadManager"

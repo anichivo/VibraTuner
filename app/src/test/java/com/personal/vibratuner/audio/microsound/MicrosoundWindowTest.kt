@@ -227,4 +227,48 @@ class MicrosoundWindowTest {
         )
         assertNull(entity.window)
     }
+
+    @Test
+    fun clipToWindowHandlesDstFallBackOverlap() {
+        val berlin = ZoneId.of("Europe/Berlin")
+        val window = MicrosoundWindow(startMinuteOfDay = 2 * 60 + 30, endMinuteOfDay = 4 * 60)
+        val secondPass0215 = LocalDateTime.of(2026, 10, 25, 2, 15)
+            .atZone(berlin)
+            .withLaterOffsetAtOverlap()
+            .toInstant()
+            .toEpochMilli()
+
+        val clipped = MicrosoundWindowCalculator.clipToWindow(secondPass0215, window, berlin)
+        val expected = LocalDateTime.of(2026, 10, 25, 2, 30)
+            .atZone(berlin)
+            .withLaterOffsetAtOverlap()
+            .toInstant()
+            .toEpochMilli()
+
+        assertTrue(clipped >= secondPass0215)
+        assertEquals(expected, clipped)
+        assertTrue(MicrosoundWindowCalculator.isWithinWindow(clipped, window, berlin))
+    }
+
+    @Test
+    fun clipToWindowHandlesDstSpringForwardGapOutsideWindow() {
+        val berlin = ZoneId.of("Europe/Berlin")
+        // 02:30 на 2026-03-29 прыгает в 03:30 (за пределы окна 02:30..03:15) ->
+        // переносим на следующее валидное открытие окна (2026-03-30 02:30).
+        val window = MicrosoundWindow(startMinuteOfDay = 2 * 60 + 30, endMinuteOfDay = 3 * 60 + 15)
+        val beforeGap = LocalDateTime.of(2026, 3, 29, 1, 30)
+            .atZone(berlin)
+            .toInstant()
+            .toEpochMilli()
+
+        val clipped = MicrosoundWindowCalculator.clipToWindow(beforeGap, window, berlin)
+        val expected = LocalDateTime.of(2026, 3, 30, 2, 30)
+            .atZone(berlin)
+            .toInstant()
+            .toEpochMilli()
+
+        assertTrue(clipped >= beforeGap)
+        assertEquals(expected, clipped)
+        assertTrue(MicrosoundWindowCalculator.isWithinWindow(clipped, window, berlin))
+    }
 }

@@ -17,9 +17,9 @@ data class AppDimens(
     val radiusSm: Dp = 8.dp,
     val radiusMd: Dp = 12.dp,
     val radiusLg: Dp = 16.dp,
-    val radiusXl: Dp = 24.dp,
     val radiusPill: Dp = 100.dp,
 
+    val schedulePairWidth: Dp = 264.dp,
     val minTouchTarget: Dp = 48.dp,
 
     // Нижняя навигация с пятью разделами (часть 4: добавлен «Эквалайзер»):
@@ -34,7 +34,6 @@ data class AppDimens(
     val iconSizeSm: Dp = 18.dp,
     val iconSizeMd: Dp = 24.dp,
     val iconSizeLg: Dp = 32.dp,
-    val iconSizeXl: Dp = 48.dp,
 
     // Иконка происхождения трека в «Моей коллекции» (Stage 3): маленькая и
     // приглушённая (доля непрозрачности к `onSurfaceVariant`), чтобы служить
@@ -50,6 +49,10 @@ data class AppDimens(
     val emptyStateBadgeSize: Dp = 72.dp,
     val fabListBottomPadding: Dp = 80.dp,
     val wideScreenBreakpoint: Dp = 600.dp,
+    val compactHeightBreakpoint: Dp = 480.dp,
+    val compactRailMinWidth: Dp = 480.dp,
+    val compactWidthBreakpoint: Dp = 360.dp,
+    val actionLabelMaxFontScale: Float = 1.4f,
 
     // Глобальный мини-плеер (Part 2/3): высота ряда управления, зона жеста
     // полосы прогресса (>= 48.dp — требование доступности), толщина самой линии
@@ -82,19 +85,16 @@ data class AppDimens(
     // Экран «Эквалайзер» (Stage 1): слот значения регулятора — ФИКСИРОВАННОЙ
     // ширины, иначе подпись («0%» / «100%» / «+500%» / «x0,25») меняет ширину
     // колонки названия и подсказки, и карточка меняет высоту во время
-    // протяжки. 72 dp вмещают самое длинное значение («+500%»), масштаб
+    // протяжки. 92 dp вмещают значение «1000 мс», масштаб
     // шрифта сверху ограничен, чтобы крупный системный шрифт не обрезал текст.
-    val equalizerValueSlotWidth: Dp = 72.dp,
+    val equalizerValueSlotWidth: Dp = 92.dp,
     val equalizerValueMaxFontScale: Float = 1.3f,
+    val equalizerHeaderMinWidth: Dp = 280.dp,
 
-    // Слайдер эквалайзера с рисками: тонкая дорожка, короткие риски по
-    // круглым значениям и приглушённый цвет рисок. Высота области рисок
-    // больше дорожки — риски выступают над ней и не утолщают полосу.
-    val sliderTrackHeight: Dp = 4.dp,
-    val sliderTickAreaHeight: Dp = 10.dp,
-    val sliderTickWidth: Dp = 2.dp,
-    val sliderTickHeight: Dp = 8.dp,
-    val sliderTickAlpha: Float = 0.55f,
+    val sliderTickSize: Dp = 2.dp,
+    val sliderNeutralTickHeight: Dp = 6.dp,
+    val sliderTickAlpha: Float = 0.35f,
+    val sliderNeutralTickAlpha: Float = 0.5f,
 
     // Встроенная справка (этап 4): визуальный размер иконки «i» внутри
     // области нажатия minTouchTarget, максимальная ширина диалога и доля
@@ -103,23 +103,16 @@ data class AppDimens(
     val helpDialogMaxWidth: Dp = 560.dp,
     val helpDialogBodyMaxHeightFraction: Float = 0.6f,
 
-    // Сетка плейлистов «Моей медиатеки» (Stage 1): карточки — визуальная
-    // доминанта экрана, две колонки на всю ширину. Stage 3: из карточки убрано
-    // лишнее вертикальное «воздушное» пространство (внутренние отступы и зазор
-    // над названием), поэтому она стала заметно ниже. Контент, размеры шрифтов
-    // и область нажатия всей карточки не изменились.
-    val playlistGridCardMinHeight: Dp = 144.dp,
-    // Вертикальные внутренние поля карточки плейлиста — только они меньше
-    // горизонтальных (spacingMd): текст прижимается к краям без «воздуха».
+    // Компактная сетка плейлистов «Моей коллекции»: две колонки на всю ширину,
+    // однострочная/двухстрочная горизонтальная карточка (иконка + название +
+    // статус скачивания) с минимальной высотой >= minTouchTarget (56 dp).
+    val playlistGridCardMinHeight: Dp = 56.dp,
     val playlistCardVerticalPadding: Dp = 8.dp,
-    // Тонкая полоса прогресса скачивания добавленного плейлиста в карточке
-    // сетки: обновляется в реальном времени, высота — только из Dimens.
-    val playlistDownloadProgressHeight: Dp = 4.dp,
-    // Область прогресса в карточке сетки зарезервирована ВСЕГДА (полоса +
-    // проценты), поэтому высота карточки не меняется при старте и окончании
-    // скачивания. Складывается из полосы (4 dp) + зазора (4 dp) + строки
-    // bodySmall (16 dp); при простое область пустая.
-    val playlistDownloadProgressAreaHeight: Dp = 24.dp,
+    val playlistCardHorizontalPadding: Dp = 12.dp,
+    // Тонкая полоса прогресса скачивания по нижнему краю карточки: накладывается
+    // поверх нижнего поля, поэтому старт и завершение загрузки не меняют высоту.
+    val playlistDownloadProgressHeight: Dp = 3.dp,
+    val playlistDownloadProgressGap: Dp = 0.dp,
 
     // Нижний лист выбора плейлиста (часть 3): максимальная высота списка
     // плейлистов; сам лист остаётся обёрткой по содержимому (heightIn, не height).
@@ -145,6 +138,8 @@ data class AppDimens(
     // строка лежит на лёгкой акцентной подложке; все значения — из темы.
     val wheelItemHeight: Dp = 48.dp,
     val wheelPickerVisibleItems: Int = 5,
+    val compactWheelVisibleItems: Int = 3,
+    val wheelFullHeightBreakpoint: Dp = 680.dp,
     val wheelPickerMaxFontScale: Float = 1.5f,
     val wheelPickerNeighborAlpha: Float = 0.45f,
     val wheelPickerBandAlpha: Float = 0.16f,
@@ -180,28 +175,21 @@ data class AppDimens(
     // он плавно скрывается (затухание + уменьшение высоты) одной длительностью.
     val addBannerAnimationDurationMs: Int = 220,
 
-    // ОБЩИЙ выбор звука/трека (Part 1): модальное окно с прокручиваемой сеткой
-    // карточек, закреплённой нижней панелью и одним предпросмотром. Две колонки
-    // на телефоне, одинаковая минимальная высота карточки (название — до двух
-    // строк), выбранная карточка — рамкой 2 dp, смена состояния — за 150 мс.
-    // Появление карточки окна — единственная анимация (окно не анимирует себя).
-    val soundPickerColumns: Int = 2,
+    // ОБЩИЙ выбор звука/плейлиста: модальное окно с одноколоночным списком
+    // строк, закреплённой шапкой (с кнопкой добавления файла), разделителями,
+    // нижней панелью и одним предпросмотром. Все размеры берутся только отсюда.
     val soundPickerMaxWidth: Dp = 480.dp,
-    // Part 3: предел высоты сетки увеличен (320 -> 440 dp), поэтому в окне
-    // видно ТРИ ряда карточек вместо двух. Сам предел задаёт только число
-    // полных рядов; фактическая высота сетки дополнительно ограничивается
-    // свободным местом окна (см. `SoundPickerDialog`), поэтому маленький экран
-    // и горизонтальная ориентация по-прежнему помещаются.
-    val soundPickerGridMaxHeight: Dp = 440.dp,
-    // Частично видимый СЛЕДУЮЩИЙ ряд под последним полным: подсказка, что
-    // список продолжается (плюс полоса прокрутки справа). Добавляется, только
-    // если элементов больше, чем помещается.
-    val soundPickerNextRowPeek: Dp = 40.dp,
-    val soundPickerCardMinHeight: Dp = 120.dp,
+    val soundPickerListMaxHeight: Dp = 420.dp,
+    val soundPickerRowMinHeight: Dp = 56.dp,
+    val soundPickerRadioSize: Dp = 22.dp,
+    val soundPickerRadioCheckSize: Dp = 14.dp,
+    val soundPickerRadioBorderWidth: Dp = 1.5.dp,
+    val soundPickerPreviewButtonSize: Dp = 36.dp,
     val soundPickerSelectedBorderWidth: Dp = 2.dp,
     val soundPickerSelectionAnimationMs: Int = 150,
     val soundPickerAppearDurationMs: Int = 150,
     val soundPickerAppearInitialScale: Float = 0.94f,
+    val soundPickerScrimAlpha: Float = 0.56f,
 
     // Тонкая полоса прокрутки списков окна выбора (Part 3): ширина, минимальная
     // длина бегунка, отступ от правого края, прозрачность в покое и при
@@ -217,7 +205,26 @@ data class AppDimens(
     val scrollIndicatorEndInset: Dp = 2.dp,
     val scrollIndicatorIdleAlpha: Float = 0.22f,
     val scrollIndicatorActiveAlpha: Float = 0.5f,
-    val scrollIndicatorAlphaAnimationMs: Int = 220
+    val scrollIndicatorAlphaAnimationMs: Int = 220,
+    val disabledContentAlpha: Float = 0.5f,
+
+    // Регуляторы вкладки «Генератор»: фиксированная ширина слота значения в
+    // капсуле «− | значение | +» выравнивает колонки кнопок по вертикали,
+    // тонкая полоса под числом показывает долю диапазона и подсказывает, что
+    // значение открывает ползунок.
+    val generatorSheetHeightFraction: Float = 0.85f,
+    val generatorModesMinWidth: Dp = 248.dp,
+    val generatorValueSlotWidth: Dp = 104.dp,
+    val generatorControlLabelWidth: Dp = 132.dp,
+    val generatorRhythmRowWidth: Dp = 296.dp,
+    val generatorValueMaxFontScale: Float = 1.15f,
+    val generatorValueBarHeight: Dp = 3.dp,
+    val generatorStepperDividerHeight: Dp = 20.dp,
+
+    // Однострочные чипы фильтра «Моей коллекции»: умещаются в один ряд на любом экране.
+    val filterChipHeight: Dp = 36.dp,
+    val filterChipHorizontalPadding: Dp = 10.dp,
+    val filterChipMinHorizontalPadding: Dp = 5.dp
 )
 
 val LocalAppDimens = staticCompositionLocalOf { AppDimens() }

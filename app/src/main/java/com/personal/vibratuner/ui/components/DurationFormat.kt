@@ -50,11 +50,7 @@ fun formatDurationWords(minutes: Int): String = when (val label = durationLabel(
         label.minutes
     )
 
-    is DurationLabel.Hours -> pluralStringResource(
-        R.plurals.duration_hours,
-        label.hours,
-        label.hours
-    )
+    is DurationLabel.Hours -> formatWholeHours(label.hours)
 
     is DurationLabel.Minutes -> stringResource(R.string.duration_value_minutes, label.minutes)
 }
@@ -102,21 +98,30 @@ fun formatTrackDuration(durationMs: Long): String? =
         null -> null
         is TrackDurationLabel.HoursMinutes -> stringResource(
             R.string.track_duration_hours_minutes_format,
-            pluralStringResource(R.plurals.duration_hours, label.hours, label.hours),
+            formatWholeHours(label.hours),
             label.minutes
         )
 
-        is TrackDurationLabel.Hours -> pluralStringResource(
-            R.plurals.duration_hours,
-            label.hours,
-            label.hours
-        )
+        is TrackDurationLabel.Hours -> formatWholeHours(label.hours)
 
         is TrackDurationLabel.Minutes -> stringResource(
             R.string.duration_value_minutes,
             label.minutes
         )
     }
+
+@Composable
+private fun formatWholeHours(hours: Int): String =
+    pluralStringResource(R.plurals.duration_hours, hours, hours)
+
+/** Общая подпись для библиотеки, плейлиста и генератора. */
+@Composable
+internal fun formatTrackSubtitle(durationMs: Long, createdAtMs: Long, nowMs: Long): String? {
+    val duration = formatTrackDuration(durationMs)
+    if (createdAtMs <= 0L) return duration
+    val date = formatRelativeCreationDate(createdAtMs, nowMs) ?: return duration
+    return if (duration == null) date else stringResource(R.string.playlist_summary_format, duration, date)
+}
 
 /**
  * Миллисекунды -> минуты для итоговой длительности плейлиста. Округление вверх:

@@ -156,4 +156,16 @@ class DownloadedFilesCleanerTest {
         assertTrue(report.allDeleted)
         assertEquals(1, layer.deleteCalls.count { it == url })
     }
+
+    @Test
+    fun emptyLayersReportsTargetsAsRemainingInsteadOfDeleted() = runTest {
+        val url = "https://example.com/one.mp3"
+
+        val report = cleaner().delete(listOf(url))
+
+        assertEquals(1, report.attempted)
+        assertFalse(report.allDeleted)
+        assertEquals(setOf(url), report.remainingUrls)
+        assertTrue(report.deletedUrls.isEmpty())
+    }
 }

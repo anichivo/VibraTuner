@@ -121,7 +121,7 @@ class PlaybackCoordinatorTest {
         assertTrue(rejectedActions.first() is CoordinatorAction.LogMessage)
 
         // Завершение микрозвука -> возврат к музыке
-        val completeActions = coordinator.processEvent(CoordinatorEvent.MicroSoundCompleted)
+        val completeActions = coordinator.processEvent(CoordinatorEvent.MicroSoundCompleted())
         assertTrue(coordinator.state is CoordinatorState.MusicPlaying)
         val resumedState = coordinator.state as CoordinatorState.MusicPlaying
         assertEquals(sampleTrack1, resumedState.currentTrack)

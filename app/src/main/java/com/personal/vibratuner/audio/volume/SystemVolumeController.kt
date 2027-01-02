@@ -8,6 +8,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.math.roundToInt
 
 /**
  * Исходный уровень системной громкости потока и уровень, который выставило
@@ -17,7 +18,9 @@ import kotlinx.coroutines.sync.withLock
  */
 data class VolumeBackupEntry(
     val original: Int,
-    val target: Int
+    val target: Int,
+    // В резерве на диске только на время перехода между двумя уровнями приложения.
+    val previousTarget: Int? = null
 )
 
 /**
@@ -47,53 +50,16 @@ interface VolumeBackupStore {
 }
 
 /**
- * Инъекция времени: используется для меток планового восстановления и лога.
- * В тестах с виртуальным временем сюда передаётся время тестового планировщика.
- */
-fun interface TimeSource {
-    fun nowMs(): Long
-
-    companion object {
-        val SYSTEM = TimeSource { System.currentTimeMillis() }
-    }
-}
-
-/**
- * ЕДИНСТВЕННЫЙ класс, которому разрешено менять системную громкость (часть 3).
- *
- * Политика:
- * - поднимаем громкость потоков плееров до максимума, только когда
- *   `settings.enabled && settings.boostSystemVolume && appIsAudible`;
- * - перед первым подъёмом ОБЯЗАТЕЛЬНО сохраняем исходные уровни, затем ставим
- *   максимум; существующий резерв никогда не перезаписывается максимальным
- *   значением (повторный подъём идемпотентен);
- * - когда звук остановился/встал на паузу — возвращаем исходные уровни после
- *   короткой задержки [RESTORE_GRACE_MS], чтобы смена треков и прерывистая
- *   пауза не дёргали громкость;
- * - когда выключили эквалайзер/подъём системной громкости, остановили сервис,
- *   убрали задачу или явно остановили воспроизведение — восстанавливаем
- *   немедленно, без задержки;
- * - поток восстанавливается ТОЛЬКО если его текущая громкость всё ещё равна
- *   нашему максимуму. Если пользователь изменил её вручную — не перезаписываем,
- *   снимаем резерв и не форсируем подъём до следующего цикла;
- * - любая ошибка backend/store логируется и не выходит наружу: громкость не
- *   может остановить, задержать или уронить воспроизведение.
- *
- * Потоки передаются снаружи — они вычисляются из `AudioAttributes` реальных
- * плееров приложения (никакого захардкоженного STREAM_MUSIC).
- *
- * Потокобезопасность: [update] и [restoreImmediately] вызываются
- * в главном потоке; вся асинхронная работа идёт в [scope] на том же
- * последовательном диспетчере. Поэтому поля класса читаются и пишутся
- * в одном потоке, а [operationMutex] сериализует только подъём и recovery.
+ * Меняет системный уровень только на время слышимого воспроизведения.
+ * Резерв пишется до изменения громкости. Остановка возвращает уровень синхронно
+ * и отменяет операции, которые ждут DataStore или запуска аудиовыхода.
+ * Все вызовы и scope контроллера сервиса работают на главном потоке.
  */
 class SystemVolumeController(
     private val backend: VolumeBackend,
     private val backupStore: VolumeBackupStore,
     streams: Set<Int> = emptySet(),
     private val scope: CoroutineScope,
-    private val graceMs: Long = RESTORE_GRACE_MS,
-    private val timeSource: TimeSource = TimeSource.SYSTEM,
     private val log: (String) -> Unit = {}
 ) {
 
@@ -105,78 +71,140 @@ class SystemVolumeController(
 
     /** Текущее решение state machine; сюда же смотрит in-flight подъём. */
     private var shouldBoost: Boolean = false
+    private var targetFraction: Float? = null
+    private var revision = 0L
 
-    /** Последнее значение «эквалайзер и переключатель разрешают подъём». */
-    private var boostAllowed: Boolean = false
-    private var graceJob: Job? = null
+    // Только для ещё не подтверждённой Android записи. После успешного
+    // изменения не пытаемся перебить аппаратные кнопки громкости.
+    private val unconfirmed = mutableMapOf<Int, Int>()
 
     private val operationMutex = Mutex()
     private val persistMutex = Mutex()
+    private var restoreRetryJob: Job? = null
 
     /**
      * Новые входы state machine. Вызывается на КАЖДОЕ изменение настроек
      * эквалайзера или флага слышимости; повтор того же решения — no-op.
      */
-    fun update(newSettings: EqualizerSettings, appIsAudible: Boolean) {
-        val settings = EqualizerSettings.sanitize(newSettings)
-        val boostAllowedNow = settings.enabled && settings.boostSystemVolume
-        val newShouldBoost = boostAllowedNow && appIsAudible
-        val wasBoostAllowed = boostAllowed
-        boostAllowed = boostAllowedNow
-
-        if (newShouldBoost == shouldBoost) {
-            // Особый случай: звук уже замолчал, ждёт grace-восстановления, а
-            // пользователь в этот момент выключил эквалайзер/переключатель.
-            // shouldBoost при этом не меняется, но ждать больше нельзя:
-            // по политике выключение настроек возвращает уровень сразу.
-            if (!boostAllowedNow && wasBoostAllowed) {
-                log("Подъём запрещён во время grace: немедленное восстановление")
-                cancelGraceRestore()
-                if (restoreBackupNow("эквалайзер/подъём выключен")) persistAsync()
-            }
+    fun update(
+        newSettings: EqualizerSettings,
+        appIsAudible: Boolean,
+        scheduledLevel: Float? = null
+    ) {
+        val level = scheduledLevel?.takeIf { it.isFinite() }?.coerceIn(0f, 1f)
+        val allowed = level != null && newSettings.scheduledFromMax
+        if (!appIsAudible || !allowed) {
+            if (shouldBoost || backup.isNotEmpty()) restoreImmediately()
             return
         }
-
-        shouldBoost = newShouldBoost
-        if (newShouldBoost) {
-            cancelGraceRestore()
-            log("Эквалайзер и звук активны: поднимаю системную громкость до максимума")
-            scope.launch { boostIfNeeded() }
-            return
-        }
-
-        if (!boostAllowedNow) {
-            // Эквалайзер выключен или выключен подъём системной громкости:
-            // ждать нечего, пользователь ждёт возврат уровня сразу.
-            log("Подъём системной громкости выключен: немедленное восстановление")
-            cancelGraceRestore()
-            if (restoreBackupNow("эквалайзер/подъём выключен")) persistAsync()
-            return
-        }
-
-        // Политика разрешает подъём, но звука нет: это пауза/остановка/
-        // прерывистая пауза. Даём короткую задержку, чтобы смена треков
-        // и короткие паузы не заставляли громкость мигать.
-        scheduleGraceRestore()
+        if (shouldBoost && level == targetFraction) return
+        restoreRetryJob?.cancel()
+        restoreRetryJob = null
+        targetFraction = level
+        shouldBoost = true
+        unconfirmed.clear()
+        val request = ++revision
+        scope.launch { applyTargetIfNeeded(request, level) }
     }
 
-    /**
-     * Немедленный возврат исходной громкости без grace-задержки. Вызывается
-     * на путях остановки сервиса/задачи/явной остановки воспроизведения.
-     * Безопасен и идемпотентен: без резерва — no-op.
-     */
     fun restoreImmediately() {
-        val wasBoosted = shouldBoost
+        val request = ++revision
+        targetFraction = null
         shouldBoost = false
-        cancelGraceRestore()
-        log(
-            if (wasBoosted) {
-                "Немедленное восстановление системной громкости (остановка)"
-            } else {
-                "Немедленное восстановление системной громкости"
+        unconfirmed.clear()
+        restoreRetryJob?.cancel()
+        restoreRetryJob = null
+        if (!backupLoaded) {
+            restoreRetryJob = scope.launch { loadAndRestoreIfIdle(request) }
+            return
+        }
+        if (restoreBackupNow("остановка или смена режима")) persistAsync()
+        scheduleRestoreRetriesIfNeeded(request)
+    }
+
+    private suspend fun loadAndRestoreIfIdle(request: Long) {
+        operationMutex.withLock {
+            if (shouldBoost || request != revision) return
+            if (!backupLoaded) {
+                val stored = try {
+                    backupStore.load()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log("Не удалось прочитать резерв системной громкости: ${e.message}")
+                    return
+                }
+                backup.clear()
+                backup.putAll(stored)
+                backupLoaded = true
             }
-        )
-        if (restoreBackupNow("немедленное восстановление")) persistAsync()
+            if (shouldBoost || request != revision) return
+            if (restoreBackupNow("остановка после загрузки резерва")) {
+                saveBackupSnapshot(backup.toMap())
+            }
+        }
+        if (!shouldBoost && request == revision && backup.isNotEmpty()) {
+            runRestoreRetries(request)
+        }
+    }
+
+    private fun scheduleRestoreRetriesIfNeeded(request: Long) {
+        if (backup.isEmpty()) return
+        restoreRetryJob?.cancel()
+        restoreRetryJob = scope.launch { runRestoreRetries(request) }
+    }
+
+    private suspend fun runRestoreRetries(request: Long) {
+        for (waitMs in RESTORE_RETRY_DELAYS_MS) {
+            delay(waitMs)
+            if (request != revision || shouldBoost || backup.isEmpty()) break
+            if (restoreBackupNow("повторный возврат")) {
+                saveBackupSnapshot(backup.toMap())
+            }
+        }
+    }
+
+    /** На некоторых устройствах запись до запуска аудиовыхода игнорируется без ошибки. */
+    fun onPlaybackStarted() {
+        retryUnconfirmed("старт плеера")
+    }
+
+    private fun retryUnconfirmed(reason: String) {
+        if (!shouldBoost || unconfirmed.isEmpty()) return
+        var backupChanged = false
+        for ((stream, before) in unconfirmed.toMap()) {
+            val entry = backup[stream] ?: continue
+            try {
+                val current = backend.getVolume(stream)
+                if (current != before) {
+                    // Уровень уже изменился (пользователем или асинхронно системой) — не перебиваем.
+                    if (current == entry.target && entry.previousTarget != null) {
+                        backup[stream] = entry.copy(previousTarget = null)
+                        backupChanged = true
+                    }
+                    unconfirmed.remove(stream)
+                    continue
+                }
+                backend.setVolume(stream, entry.target)
+                val actual = backend.getVolume(stream)
+                log("Поток $stream: повтор ($reason), цель ${entry.target}, факт $actual")
+                if (actual != before) {
+                    backup[stream] = entry.copy(target = actual, previousTarget = null)
+                    unconfirmed.remove(stream)
+                    backupChanged = true
+                }
+            } catch (e: Exception) {
+                log("Поток $stream: ошибка повторной установки ($reason): ${e.message}")
+            }
+        }
+        if (backupChanged) persistAsync()
+    }
+
+    /** Дожидается завершения активных операций и записи резерва перед закрытием scope. */
+    suspend fun awaitIdle() {
+        restoreRetryJob?.join()
+        operationMutex.withLock { }
+        persistMutex.withLock { }
     }
 
     /**
@@ -222,7 +250,7 @@ class SystemVolumeController(
     // Внутренняя механика
     // ------------------------------------------------------------------
 
-    private suspend fun boostIfNeeded() {
+    private suspend fun applyTargetIfNeeded(request: Long, fraction: Float) {
         operationMutex.withLock {
             if (!backupLoaded) {
                 val stored = try {
@@ -237,7 +265,7 @@ class SystemVolumeController(
                 backup.putAll(stored)
                 backupLoaded = true
             }
-            if (!shouldBoost) {
+            if (!shouldBoost || revision != request) {
                 log("Подъём громкости отменён: звук уже не играет")
                 return
             }
@@ -246,8 +274,8 @@ class SystemVolumeController(
                 return
             }
 
-            val newEntries = linkedMapOf<Int, VolumeBackupEntry>()
-            val maxLevels = linkedMapOf<Int, Int>()
+            val next = backup.toMutableMap()
+            val observed = linkedMapOf<Int, Int>()
             for (stream in targetStreams) {
                 val max = try {
                     backend.getMaxVolume(stream)
@@ -265,75 +293,72 @@ class SystemVolumeController(
                     log("Поток $stream недоступен (volume): ${e.message}")
                     continue
                 }
+                val target = (max * fraction).roundToInt().coerceIn(if (fraction > 0f) 1 else 0, max)
                 val existing = backup[stream]
-                when {
-                    existing == null ->
-                        newEntries[stream] = VolumeBackupEntry(original = current, target = max)
-                    // Пользователь успел изменить громкость, пока резерв не был
-                    // восстановлен: запоминаем ЕГО уровень, а не максимум.
-                    current != existing.target ->
-                        newEntries[stream] = VolumeBackupEntry(original = current, target = max)
-                }
-                maxLevels[stream] = max
+                // Музыка → микрозвук → музыка остаются одной цепочкой восстановления.
+                val original = if (existing != null && (current == existing.target || current == existing.previousTarget)) {
+                    existing.original
+                } else current
+                next[stream] = VolumeBackupEntry(original, target)
+                observed[stream] = current
             }
-            if (maxLevels.isEmpty()) {
-                log("Нечего поднимать: все потоки недоступны")
+            if (observed.isEmpty()) return
+            // До завершения записи в памяти остаётся фактически установленная цель.
+            // Поэтому stop/выключение во время suspend вернёт исходный уровень.
+            // Если процесс прервётся между записью и setVolume, на устройстве
+            // ещё может быть прежняя цель. Для восстановления учитываем обе.
+            val pending = next.mapValues { (stream, entry) ->
+                val old = observed[stream]
+                if (old != null && old != entry.original && old != entry.target) {
+                    entry.copy(previousTarget = old)
+                } else entry
+            }
+            if (pending != backup && !saveBackupSnapshot(pending)) {
+                log("Изменение отменено: исходная громкость не сохранена")
                 return
             }
-
-            val previous = backup.toMap()
-            if (newEntries.isNotEmpty()) {
-                backup.putAll(newEntries)
-                // КРИТИЧНО: сначала постоянный резерв, и только потом максимум.
-                if (!saveBackupSnapshot(backup.toMap())) {
-                    backup.clear()
-                    backup.putAll(previous)
-                    log("Подъём отменён: исходная громкость не сохранена")
-                    return
-                }
-            }
-            if (!shouldBoost) {
-                // Состояние изменилось, пока писали резерв: громкость не
-                // поднимаем, а только что сохранённые записи откатываем.
-                if (newEntries.isNotEmpty()) {
-                    backup.clear()
-                    backup.putAll(previous)
-                    saveBackupSnapshot(backup.toMap())
-                }
-                log("Подъём отменён после сохранения: звук уже не играет")
+            if (!shouldBoost || request != revision) {
+                saveBackupSnapshot(backup.toMap())
                 return
             }
-
-            for ((stream, max) in maxLevels) {
+            for ((stream, before) in observed) {
+                val entry = next.getValue(stream)
                 try {
-                    backend.setVolume(stream, max)
-                    log("Поток $stream: громкость поднята до $max")
+                    if (backend.getVolume(stream) != before) {
+                        log("Поток $stream: громкость изменена вручную, пропуск")
+                        backup.remove(stream)
+                        continue
+                    }
+                    if (before == entry.target) {
+                        backup[stream] = entry
+                        continue
+                    }
+                    // Если Android отклонил запись исключением, прежний резерв остаётся
+                    // действующим. До подтверждения учитываем и предыдущую цель.
+                    backend.setVolume(stream, entry.target)
+                    backup[stream] = pending.getValue(stream)
+                    unconfirmed[stream] = before
+                    val actual = backend.getVolume(stream)
+                    if (actual != before) {
+                        backup[stream] = entry.copy(target = actual)
+                        unconfirmed.remove(stream)
+                    }
+                    log("Поток $stream: цель ${entry.target}, факт $actual")
                 } catch (e: Exception) {
-                    // Сбой одного потока не мешает остальным и не трогает playback.
-                    log("Не удалось поднять громкость потока $stream: ${e.message}")
+                    log("Не удалось изменить громкость потока $stream: ${e.message}")
                 }
             }
-        }
-    }
-
-    private fun scheduleGraceRestore() {
-        cancelGraceRestore()
-        val dueAtMs = timeSource.nowMs() + graceMs
-        log("Звук остановился: восстановление громкости через $graceMs мс (до $dueAtMs)")
-        graceJob = scope.launch {
-            delay(graceMs)
-            if (shouldBoost) {
-                log("Grace-восстановление отменено: звук снова играет")
-                return@launch
+            // Если плеер ещё не открыл AudioTrack или callback пришёл до записи резерва,
+            // повторяем несколько раз с короткой задержкой, пока система не примет запись.
+            if (unconfirmed.isNotEmpty()) scope.launch {
+                for (waitMs in RETRY_DELAYS_MS) {
+                    delay(waitMs)
+                    if (request != revision || !shouldBoost || unconfirmed.isEmpty()) break
+                    retryUnconfirmed("отложенная проверка")
+                }
             }
-            log("Звук не вернулся: возвращаю исходную системную громкость")
-            if (restoreBackupNow("звук остановился")) persistAsync()
+            if (backup != pending) saveBackupSnapshot(backup.toMap())
         }
-    }
-
-    private fun cancelGraceRestore() {
-        graceJob?.cancel()
-        graceJob = null
     }
 
     /**
@@ -356,7 +381,13 @@ class SystemVolumeController(
                 log("Не удалось прочитать громкость потока $stream: ${e.message}")
                 continue
             }
-            if (current != entry.target) {
+            if (current == entry.original) {
+                backup.remove(stream)
+                changed = true
+                log("Поток $stream: исходная громкость ${entry.original} уже активна ($reason)")
+                continue
+            }
+            if (current != entry.target && current != entry.previousTarget) {
                 log(
                     "Поток $stream: пользователь изменил громкость " +
                         "($current вместо ${entry.target}); не перезаписываю"
@@ -367,6 +398,22 @@ class SystemVolumeController(
             }
             try {
                 backend.setVolume(stream, entry.original)
+                var after = backend.getVolume(stream)
+                if (after != entry.original) {
+                    backend.setVolume(stream, entry.original)
+                    after = backend.getVolume(stream)
+                }
+                if (after != entry.original) {
+                    if (after != current) {
+                        backup[stream] = entry.copy(target = after, previousTarget = entry.target)
+                        changed = true
+                    }
+                    log(
+                        "Поток $stream: возврат к ${entry.original} не подтверждён " +
+                            "(факт $after), сохраняю резерв"
+                    )
+                    continue
+                }
             } catch (e: Exception) {
                 log("Не удалось вернуть громкость потока $stream: ${e.message}")
                 continue
@@ -397,11 +444,8 @@ class SystemVolumeController(
         scope.launch { saveBackupSnapshot(snapshot) }
     }
 
-    companion object {
-        /**
-         * Задержка восстановления после остановки звука: короткие паузы между
-         * треками и прерывистая пауза не должны дёргать системную громкость.
-         */
-        const val RESTORE_GRACE_MS = 1_500L
+    private companion object {
+        val RETRY_DELAYS_MS = longArrayOf(200L, 400L, 800L)
+        val RESTORE_RETRY_DELAYS_MS = longArrayOf(150L, 350L, 800L, 1500L)
     }
 }

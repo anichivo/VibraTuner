@@ -13,10 +13,14 @@ import androidx.room.PrimaryKey
  * - [DOWNLOADED] — трек скачан из онлайн-каталога «От автора» ПО ОДНОМУ,
  *   поэтому является самостоятельной строкой библиотеки. Треки, скачанные
  *   только в составе плейлиста, в `tracks` НЕ попадают (см. STATE.md).
+ * - [GENERATED] — запись генератора в приватном хранилище приложения.
+ * - [YOUTUBE] — локальный аудиофайл, сохранённый плагином YouTube.
  */
 enum class TrackSource(val value: String) {
     IMPORTED("IMPORTED"),
-    DOWNLOADED("DOWNLOADED");
+    DOWNLOADED("DOWNLOADED"),
+    GENERATED("GENERATED"),
+    YOUTUBE("YOUTUBE");
 
     companion object {
         /** Неизвестное/пустое значение трактуется как обычный добавленный файл. */
@@ -39,7 +43,7 @@ data class TrackEntity(
     val dateAdded: Long = System.currentTimeMillis(),
     /**
      * Происхождение трека ([TrackSource]): старые строки и импорт с устройства —
-     * IMPORTED, скачанные по одному из каталога — DOWNLOADED.
+     * IMPORTED, скачанные по одному из каталога — DOWNLOADED, свои записи — GENERATED.
      */
     @ColumnInfo(defaultValue = "'IMPORTED'")
     val source: String = TrackSource.IMPORTED.value

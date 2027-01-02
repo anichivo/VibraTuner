@@ -75,7 +75,7 @@ fun scrollIndicatorThumb(
     val scrolled = (-firstVisibleOffset).coerceAtLeast(0f)
     val contentHeight = contentEnd + scrolled
     val overflow = contentHeight - viewportHeight
-    if (contentHeight <= 0f || overflow < minOverflowPx) return null
+    if (contentHeight <= 0f || overflow <= 0f || overflow < minOverflowPx) return null
 
     val length = (viewportHeight / contentHeight)
         .coerceAtLeast(minLengthFraction)

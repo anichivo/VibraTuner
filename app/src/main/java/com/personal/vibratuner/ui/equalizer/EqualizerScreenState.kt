@@ -1,5 +1,6 @@
 package com.personal.vibratuner.ui.equalizer
 
+import androidx.compose.runtime.Immutable
 import com.personal.vibratuner.audio.eq.EqualizerSettings
 import java.util.Locale
 
@@ -9,6 +10,7 @@ import java.util.Locale
  * единственным источником истины остаётся репозиторий. Чистая функция,
  * покрыта JVM-тестами.
  */
+@Immutable
 data class EqualizerScreenState(
     val settings: EqualizerSettings,
     val selectedPreset: EqualizerPreset?,

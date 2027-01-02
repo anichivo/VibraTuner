@@ -3,6 +3,7 @@ package com.personal.vibratuner.data.local.saf
 import android.content.Context
 import android.net.Uri
 import android.util.Log
+import androidx.core.net.toUri
 import com.personal.vibratuner.data.local.db.TrackEntity
 
 /**
@@ -16,7 +17,7 @@ class SafSavedFolderScanner(private val context: Context) : SavedFolderScanner {
 
     override fun hasReadPermission(treeUri: String): Boolean {
         val uri = parse(treeUri) ?: return false
-        return SafTrackImporter.hasPersistedReadPermission(context, uri)
+        return SafTrackImporter.checkPersistedReadPermission(context, uri)
     }
 
     override fun scan(treeUri: String): List<TrackEntity> {
@@ -26,7 +27,7 @@ class SafSavedFolderScanner(private val context: Context) : SavedFolderScanner {
     }
 
     private fun parse(treeUri: String): Uri? = try {
-        Uri.parse(treeUri)
+        treeUri.toUri()
     } catch (e: Exception) {
         Log.w(TAG, "Некорректный tree-URI папки импорта: $treeUri", e)
         null

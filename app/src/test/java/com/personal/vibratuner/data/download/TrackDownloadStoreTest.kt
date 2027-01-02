@@ -70,6 +70,8 @@ class TrackDownloadStoreTest {
         assertFalse(TrackDownloadStore.isSameFileName("${base.removeSuffix(".mp3")} (a).mp3", base))
         assertFalse(TrackDownloadStore.isSameFileName("${base.removeSuffix(".mp3")} (1).ogg", base))
         assertFalse(TrackDownloadStore.isSameFileName("${base.removeSuffix(".mp3")} ().mp3", base))
+        assertFalse(TrackDownloadStore.isSameFileName("${base.removeSuffix(".mp3")} (1X.mp3", base))
+        assertFalse(TrackDownloadStore.isSameFileName("${base.removeSuffix(".mp3")} (\u0661).mp3", base))
     }
 
     @Test
@@ -87,6 +89,30 @@ class TrackDownloadStoreTest {
     }
 
     @Test
+    fun privateDownloadPublishesOnlyCompleteNonEmptyFiles() {
+        val url = "https://example.com/track.mp3"
+        val pending = store.insertPending(url)!!
+        pending.openOutput()!!.close()
+        assertFalse(pending.publish())
+        pending.openOutput()!!.use { it.write(byteArrayOf(11, 12)) }
+        assertNull(store.existingFile(url))
+        assertTrue(pending.publish())
+        assertEquals(2L, store.existingFile(url)!!.length())
+        assertTrue(store.delete(url))
+    }
+
+    @Test
+    fun cancelledPrivateDownloadRemovesOnlyThePartialFile() {
+        val url = "https://example.com/track.mp3"
+        val pending = store.insertPending(url)!!
+        store.fileFor(url)!!.writeText("previous")
+        pending.openOutput()!!.use { it.write(1) }
+        pending.discard()
+        assertEquals("previous", store.existingFile(url)!!.readText())
+        assertFalse(store.tempFileFor(store.fileFor(url)!!).exists())
+    }
+
+    @Test
     fun deleteRemovesDownloadedAndTemporaryFiles() {
         val url = "https://example.com/track.mp3"
         val target = store.fileFor(url)!!
@@ -100,5 +126,18 @@ class TrackDownloadStoreTest {
         assertFalse(temp.exists())
         // Повторное удаление — безопасный no-op.
         assertFalse(store.delete(url))
+    }
+
+    @Test
+    fun privateDownloadReplacesExistingTargetFile() {
+        val url = "https://example.com/replace.mp3"
+        val target = store.fileFor(url)!!
+        target.parentFile!!.mkdirs()
+        target.writeBytes(byteArrayOf(1))
+
+        val pending = store.insertPending(url)!!
+        pending.openOutput()!!.use { it.write(byteArrayOf(7, 8, 9)) }
+        assertTrue(pending.publish())
+        assertEquals(3L, store.existingFile(url)!!.length())
     }
 }

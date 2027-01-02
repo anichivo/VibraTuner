@@ -14,9 +14,11 @@ import com.personal.vibratuner.audio.microsound.QuietHoursCalculator
 import com.personal.vibratuner.audio.microsound.QuietHoursSettings
 import com.personal.vibratuner.audio.microsound.SpeakerOnDurationReader
 import com.personal.vibratuner.core.platform.AlarmScheduleMode
+import com.personal.vibratuner.core.i18n.AppLocale
 import com.personal.vibratuner.core.platform.PlatformCompat
 import com.personal.vibratuner.receiver.AlarmReceiver
 import com.personal.vibratuner.receiver.MicrosoundReceiver
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import java.time.ZoneId
 
@@ -26,9 +28,9 @@ import java.time.ZoneId
  * Для ближайшего будильника на T создаётся отдельный setExactAndAllowWhileIdle
  * на sequenceStart = T − (РЕАЛЬНАЯ длительность звука + 10 с). Длительность
  * файла — медиавремя; при включённом эквалайзере реальное время звучания
- * равно `media / speed` (часть 5). Основной будильник остаётся setAlarmClock
- * на T и служит страховкой/моментом старта музыки.
- * RequestCode 3001 не пересекается с будильником (2001/2002)
+ * равно `media / speed` (часть 5). Основной будильник ставится через
+ * `scheduleSessionAlarm` на T и служит страховкой/моментом старта музыки.
+ * RequestCode 3001 не пересекается с будильником (2001)
  * и с обычными микрозвуками (4000 + id % 5000), поэтому отмена всегда находит
  * именно этот PendingIntent.
  */
@@ -51,6 +53,8 @@ object PinnedMicrosoundScheduler {
     ): Boolean {
         return try {
             scheduleInternal(context, settings, alarmId, alarmTriggerMs, playbackSpeed)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Ошибка планирования «Включения колонки», будильник не затронут", e)
             false
@@ -201,6 +205,8 @@ object PinnedMicrosoundScheduler {
     private suspend fun loadQuietHoursSettings(): QuietHoursSettings {
         return try {
             VibraTunerApplication.instance.preferencesDataStore.quietHoursFlow.first()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Не удалось прочитать часы тишины: ${e.message}", e)
             QuietHoursSettings()
@@ -240,6 +246,7 @@ object PinnedMicrosoundScheduler {
      */
     private fun displayName(context: Context, settings: PinnedMicrosoundSettings): String {
         val builtin = BuiltinMicrosoundCatalog.findByStored(settings.uri)
-        return builtin?.let { context.getString(it.nameRes) } ?: settings.fileName
+        return builtin?.let { AppLocale.localizedContext(context).getString(it.nameRes) }
+            ?: settings.fileName
     }
 }

@@ -60,6 +60,16 @@ class PlaylistDownloadKeysTest {
     }
 
     @Test
+    fun paddedMixedCaseAndDuplicateUrlsKeepTheSameDownloadStatus() {
+        val url = "HTTPS://example.org/song.mp3"
+        val tracks = listOf("  $url  ", url, "content://media/1", "http://example.org")
+        for (track in tracks) {
+            assertEquals(TrackDownloadStore.fileNameFor(track) != null, PlaylistDownloadKeys.isDownloadable(track))
+        }
+        assertTrue(PlaylistDownloadKeys.allDownloadableDownloaded(tracks, setOf(url)))
+    }
+
+    @Test
     fun allDownloadableDownloadedRequiresEveryHttpsFile() {
         val tracks = listOf(
             "https://a.example/1.mp3",

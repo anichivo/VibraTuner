@@ -1,6 +1,7 @@
 package com.personal.vibratuner.audio
 
 import com.personal.vibratuner.audio.coordinator.TrackQueueSelector
+import com.personal.vibratuner.data.local.db.TrackEntity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
@@ -13,6 +14,24 @@ import kotlin.random.Random
  * покрывает и «без немедленного повтора», и равномерность выбора.
  */
 class TrackQueueSelectorTest {
+
+    private val tracks = listOf("a", "b", "c", "d").map { TrackEntity(uri = it, title = it) }
+
+    @Test
+    fun selectedTrackDeterminesNextPositionEvenWithEqualSyntheticIds() {
+        val order = tracks.indices.toList()
+        val position = requireNotNull(TrackQueueSelector.positionInOrder(tracks, order, "c"))
+        assertEquals("d", tracks[order[position + 1]].uri)
+    }
+
+    @Test
+    fun selectionUsesPlaybackOrderAndHandlesMissingTracks() {
+        val order = listOf(2, 0, 3, 1)
+        assertEquals(1, TrackQueueSelector.positionInOrder(tracks, order, "a"))
+        assertNull(TrackQueueSelector.positionInOrder(tracks, order, "deleted"))
+        assertNull(TrackQueueSelector.positionInOrder(tracks, order, null))
+        assertNull(TrackQueueSelector.positionInOrder(tracks, emptyList(), "b"))
+    }
 
     @Test
     fun emptySource_returnsNull() {

@@ -1,7 +1,9 @@
 package com.personal.vibratuner.audio.eq
 
+import androidx.annotation.OptIn
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 
 /**
@@ -9,6 +11,7 @@ import androidx.media3.exoplayer.ExoPlayer
  * эквалайзера: audioSessionId, скорость и колбэк смены audioSessionId.
  * НЕ создаёт второй путь воспроизведения и не трогает координатор.
  */
+@OptIn(UnstableApi::class)
 class ExoPlayerEqualizerPlayer(private val player: ExoPlayer) : EqualizerPlayer {
 
     private val sessionListeners = mutableSetOf<AudioSessionIdListener>()

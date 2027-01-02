@@ -11,17 +11,38 @@ import com.personal.vibratuner.data.local.db.AlarmSoundSource
 import com.personal.vibratuner.data.local.db.PlaylistSummary
 import com.personal.vibratuner.data.local.db.TrackEntity
 import com.personal.vibratuner.service.SoundPlaybackService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 class ScheduleViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as VibraTunerApplication
-    private val alarmDao = VibraTunerApplication.instance.database.alarmDao()
-    private val playlistRepository = VibraTunerApplication.instance.playlistRepository
+    val bluetoothConnection = app.bluetoothAudio.connection
+    private val alarmDao = app.database.alarmDao()
+    private val bluetoothOffer = MutableStateFlow<String?>(null)
+    val suggestedBluetoothName = bluetoothOffer.asStateFlow()
+    val connectedDevices = app.bluetoothAudio.connectedDevices
+
+    fun dismissBluetoothOffer() {
+        bluetoothOffer.value = null
+    }
+
+    fun enableBluetooth(name: String) {
+        viewModelScope.launch {
+            app.preferencesDataStore.enableScheduleBluetooth(name)
+            dismissBluetoothOffer()
+        }
+    }
+
+    private val playlistRepository = app.playlistRepository
 
     /**
      * Сеансы из Room. `null` — первый ответ БД ещё не пришёл: экран обязан
@@ -30,28 +51,30 @@ class ScheduleViewModel(application: Application) : AndroidViewModel(application
      * никогда не сбрасывается в `null` (в том числе при возврате на вкладку).
      */
     val alarms: StateFlow<List<AlarmEntity>?> = alarmDao.getAllAlarmsFlow()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /**
      * Имена плейлистов каталога «От автора» (catalogId -> name) из КЕША манифеста,
-     * без сети. Нужны карточке расписания и редактору будильника: плейлист
-     * каталога можно запланировать, не добавляя в «Мою коллекцию», поэтому имени
-     * в Room нет и схема БД ради него не меняется.
+     * без сети. Обновляются реактивно, как только каталог загрузил/перечитал манифест.
      */
-    val catalogPlaylistNames: StateFlow<Map<String, String>> = flow {
-        val names = try {
-            app.authorManifest.loadCached()
-                .orEmpty()
-                .associate { it.id to it.name }
-        } catch (e: Exception) {
-            emptyMap()
+    val catalogPlaylistNames: StateFlow<Map<String, String>> = app.authorManifest.cachedPlaylists
+        .onStart {
+            if (app.authorManifest.cachedPlaylists.value == null) {
+                try {
+                    app.authorManifest.loadCached()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Ошибка чтения кеша не мешает расписанию.
+                }
+            }
         }
-        emit(names)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+        .map { playlists -> playlists.orEmpty().associate { it.id to it.name } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
     /** Библиотека треков для выбора мелодии будильника. */
     val tracks: StateFlow<List<TrackEntity>> =
-        VibraTunerApplication.instance.database.trackDao().getAllTracksFlow()
+        app.database.trackDao().getAllTracksFlow()
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     /** Локальные плейлисты (включая «Любимое») для источника PLAYLIST. */
@@ -112,17 +135,23 @@ class ScheduleViewModel(application: Application) : AndroidViewModel(application
                 catalogPlaylistId = if (isPlaylist) draft.catalogPlaylistId else null,
                 shuffle = isPlaylist && draft.shuffle
             )
-            if (id == 0L) {
+            val insertedId = if (id == 0L) {
                 alarmDao.insertAlarm(alarm)
             } else {
                 // Редактирование отменяет возможный уже идущий предзвук этого будильника.
                 SoundPlaybackService.cancelAlarmSequence(id)
                 alarmDao.updateAlarm(alarm)
+                null
             }
             AlarmScheduler.rescheduleAll(
                 getApplication(),
                 reason = if (id == 0L) "создание будильника" else "правка будильника id=$id"
             )
+            // alarms.id — AUTOINCREMENT. Даже после удаления всех сеансов 1 не выдаётся повторно.
+            if (insertedId == 1L) {
+                val rule = app.preferencesDataStore.scheduleBluetoothFlow.first()
+                if (!rule.enabled) bluetoothOffer.value = rule.deviceName
+            }
         }
     }
 }

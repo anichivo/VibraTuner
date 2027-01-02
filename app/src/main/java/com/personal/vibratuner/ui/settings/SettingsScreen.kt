@@ -1,5 +1,9 @@
 package com.personal.vibratuner.ui.settings
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import androidx.annotation.StringRes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -10,65 +14,106 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowForward
-import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.semantics.Role
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.personal.vibratuner.R
+import com.personal.vibratuner.audio.ScheduleConnection
 import com.personal.vibratuner.audio.choppy.ChoppyValidator
 import com.personal.vibratuner.core.config.AppConfig
 import com.personal.vibratuner.core.config.AppVersion
+import com.personal.vibratuner.core.i18n.AppLanguage
+import com.personal.vibratuner.core.platform.PlatformCompat
 import com.personal.vibratuner.theme.AppTheme
+import com.personal.vibratuner.data.youtube.EngineStatus
+import com.personal.vibratuner.data.youtube.PluginStatus
+import com.personal.vibratuner.data.youtube.PLUGIN_PACKAGE
+import com.personal.vibratuner.ui.components.AppOutlinedButton
 import com.personal.vibratuner.ui.components.AppCard
 import com.personal.vibratuner.ui.components.AppWebLink
 import com.personal.vibratuner.ui.components.HelpIcon
 import com.personal.vibratuner.ui.components.HelpTopic
+import com.personal.vibratuner.ui.components.IntervalInputField
+import com.personal.vibratuner.ui.components.ScheduleBluetoothStatus
 import com.personal.vibratuner.ui.components.SettingSliderRow
+import com.personal.vibratuner.ui.components.appSwitchColors
 import com.personal.vibratuner.ui.components.dismissKeyboardOnTapOutside
 import com.personal.vibratuner.ui.components.rememberDoneKeyboardActions
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 @Composable
 fun SettingsScreen(
     contentPadding: PaddingValues,
+    onShowSnackbar: (String) -> Unit,
     modifier: Modifier = Modifier,
-    viewModel: SettingsViewModel = viewModel()
+    viewModel: SettingsViewModel = viewModel(),
+    storageViewModel: StorageViewModel = viewModel()
 ) {
     var showReliability by rememberSaveable { mutableStateOf(false) }
+    var showStorage by rememberSaveable { mutableStateOf(false) }
+    val scrollState = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    var openStorageJob by remember { mutableStateOf<Job?>(null) }
+
+    // Прогреваем подсчёт памяти в фоне при входе в «Настройки», чтобы
+    // открытие экрана «Память» не моргало индикатором загрузки.
+    LaunchedEffect(storageViewModel) {
+        storageViewModel.refreshIfNeeded()
+    }
 
     if (showReliability) {
         ReliabilityScreen(
             contentPadding = contentPadding,
             onBack = { showReliability = false },
-            modifier = modifier
+            modifier = modifier,
+            viewModel = viewModel
+        )
+        return
+    }
+
+    if (showStorage) {
+        StorageScreen(
+            contentPadding = contentPadding,
+            onBack = { showStorage = false },
+            onShowSnackbar = onShowSnackbar,
+            modifier = modifier,
+            viewModel = storageViewModel
         )
         return
     }
@@ -78,21 +123,37 @@ fun SettingsScreen(
     // Версия читается в рантайме (PackageManager): BuildConfig выключен, а
     // версия НИКОГДА не хардкодится в интерфейсе.
     val appVersion = remember(context) { AppVersion.currentName(context) }
-    val volumeRampSec by viewModel.volumeRampDurationSec.collectAsState()
-    val choppyEnabled by viewModel.choppyEnabled.collectAsState()
-    val choppyPlayMin by viewModel.choppyPlayMinutes.collectAsState()
-    val choppyPauseMin by viewModel.choppyPauseMinutes.collectAsState()
+    val volumeRampSec by viewModel.volumeRampDurationSec.collectAsStateWithLifecycle()
+    val scheduledFromMax by viewModel.scheduledFromMax.collectAsStateWithLifecycle()
+    val choppyEnabled by viewModel.choppyEnabled.collectAsStateWithLifecycle()
+    val choppyPlayMin by viewModel.choppyPlayMinutes.collectAsStateWithLifecycle()
+    val choppyPauseMin by viewModel.choppyPauseMinutes.collectAsStateWithLifecycle()
     // Проверка обновлений (часть 2): состояние — только из UpdateRepository
     // через SettingsViewModel, сеть из UI не выполняется.
-    val autoUpdateCheckEnabled by viewModel.autoUpdateCheckEnabled.collectAsState()
-    val updateAvailable by viewModel.updateAvailable.collectAsState()
-    val latestVersionName by viewModel.latestVersionName.collectAsState()
-    val latestReleaseUrl by viewModel.latestReleaseUrl.collectAsState()
+    val autoUpdateCheckEnabled by viewModel.autoUpdateCheckEnabled.collectAsStateWithLifecycle()
+    val updateAvailable by viewModel.updateAvailable.collectAsStateWithLifecycle()
+    val latestVersionName by viewModel.latestVersionName.collectAsStateWithLifecycle()
+    val latestReleaseUrl by viewModel.latestReleaseUrl.collectAsStateWithLifecycle()
+    val appLanguage by viewModel.appLanguage.collectAsStateWithLifecycle()
 
-    var playInput by rememberSaveable(choppyPlayMin) { mutableStateOf(choppyPlayMin.toString()) }
-    var pauseInput by rememberSaveable(choppyPauseMin) { mutableStateOf(choppyPauseMin.toString()) }
+    var localRampSec by remember { mutableIntStateOf(volumeRampSec) }
+    LaunchedEffect(volumeRampSec) {
+        localRampSec = volumeRampSec
+    }
 
-    val scrollState = rememberScrollState()
+    var playInput by rememberSaveable { mutableStateOf(choppyPlayMin.toString()) }
+    var pauseInput by rememberSaveable { mutableStateOf(choppyPauseMin.toString()) }
+    LaunchedEffect(choppyPlayMin) {
+        if (playInput.toIntOrNull() != choppyPlayMin) {
+            playInput = choppyPlayMin.toString()
+        }
+    }
+    LaunchedEffect(choppyPauseMin) {
+        if (pauseInput.toIntOrNull() != choppyPauseMin) {
+            pauseInput = choppyPauseMin.toString()
+        }
+    }
+
     // «Готово» на числовой клавиатуре снимает фокус и прячет клавиатуру.
     val doneActions = rememberDoneKeyboardActions()
 
@@ -101,9 +162,9 @@ fun SettingsScreen(
             .fillMaxSize()
             .dismissKeyboardOnTapOutside()
             .consumeWindowInsets(contentPadding)
-            .padding(contentPadding)
             .imePadding()
             .verticalScroll(scrollState)
+            .padding(contentPadding)
             .padding(dimens.spacingMd)
     ) {
         Text(
@@ -112,46 +173,49 @@ fun SettingsScreen(
             color = MaterialTheme.colorScheme.onBackground
         )
 
-        Spacer(modifier = Modifier.height(dimens.spacingLg))
-
         // 1. Нарастание громкости будильника
-        Text(
-            text = stringResource(R.string.settings_ramp_section),
-            style = MaterialTheme.typography.titleLarge,
-            color = MaterialTheme.colorScheme.primary
-        )
+        SettingsSectionHeader(R.string.settings_ramp_section)
 
-        Spacer(modifier = Modifier.height(dimens.spacingSm))
-
+        val maxRamp = SettingsViewModel.MAX_VOLUME_RAMP_SEC.toFloat()
         SettingSliderRow(
             title = stringResource(R.string.settings_ramp_duration),
-            description = if (volumeRampSec > 0) {
-                stringResource(R.string.settings_ramp_desc, volumeRampSec)
+            description = stringResource(R.string.settings_ramp_desc),
+            valueText = if (localRampSec > 0) {
+                stringResource(R.string.settings_seconds_format, localRampSec)
             } else {
                 stringResource(R.string.settings_ramp_disabled)
             },
-            value = volumeRampSec / 60f,
+            value = (localRampSec / maxRamp).coerceIn(0f, 1f),
             valueRange = 0f..1f,
             onValueChange = { progress ->
-                val seconds = (progress * 60).roundToInt()
-                viewModel.onVolumeRampDurationChanged(seconds)
+                localRampSec = (progress * maxRamp).roundToInt()
+                    .coerceIn(0, SettingsViewModel.MAX_VOLUME_RAMP_SEC)
+            },
+            onValueChangeFinished = {
+                viewModel.onVolumeRampDurationChanged(localRampSec)
             }
         )
 
-        Spacer(modifier = Modifier.height(dimens.spacingLg))
+        Spacer(modifier = Modifier.height(dimens.spacingSm))
 
-        // 2. Прерывистая музыка
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = stringResource(R.string.settings_choppy_section),
-                style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.weight(1f, fill = false)
+        AppCard(modifier = Modifier.fillMaxWidth()) {
+            SettingsSwitchRow(
+                title = stringResource(R.string.scheduled_mode_switch),
+                checked = scheduledFromMax,
+                onCheckedChange = viewModel::onScheduledFromMaxChanged
             )
-            HelpIcon(topic = HelpTopic.INTERMITTENT_MUSIC)
+
+            Spacer(modifier = Modifier.height(dimens.spacingXs))
+
+            Text(
+                text = stringResource(R.string.scheduled_mode_desc),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
 
-        Spacer(modifier = Modifier.height(dimens.spacingSm))
+        // 2. Прерывистая музыка
+        SettingsSectionHeader(R.string.settings_choppy_section, HelpTopic.INTERMITTENT_MUSIC)
 
         AppCard(modifier = Modifier.fillMaxWidth()) {
             Column {
@@ -176,14 +240,16 @@ fun SettingsScreen(
                 // техническая разумность — оба числа введены и больше нуля.
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(dimens.spacingSm)
+                    horizontalArrangement = Arrangement.spacedBy(dimens.spacingSm),
+                    verticalAlignment = Alignment.Bottom
                 ) {
                     IntervalInputField(
                         label = stringResource(R.string.settings_choppy_play_interval),
                         value = playInput,
-                        onValueChange = {
-                            playInput = it.take(3)
-                            val p = it.toIntOrNull() ?: 0
+                        onValueChange = { raw ->
+                            val filtered = raw.filter { it in '0'..'9' }.take(3)
+                            playInput = filtered
+                            val p = filtered.toIntOrNull() ?: 0
                             val pa = pauseInput.toIntOrNull() ?: 0
                             if (ChoppyValidator.validate(p, pa)) {
                                 viewModel.onChoppyIntervalsChanged(p, pa)
@@ -196,10 +262,11 @@ fun SettingsScreen(
                     IntervalInputField(
                         label = stringResource(R.string.settings_choppy_pause_interval),
                         value = pauseInput,
-                        onValueChange = {
-                            pauseInput = it.take(3)
+                        onValueChange = { raw ->
+                            val filtered = raw.filter { it in '0'..'9' }.take(3)
+                            pauseInput = filtered
                             val p = playInput.toIntOrNull() ?: 0
-                            val pa = it.toIntOrNull() ?: 0
+                            val pa = filtered.toIntOrNull() ?: 0
                             if (ChoppyValidator.validate(p, pa)) {
                                 viewModel.onChoppyIntervalsChanged(p, pa)
                             }
@@ -221,85 +288,65 @@ fun SettingsScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(dimens.spacingLg))
+        val connection by viewModel.bluetoothConnection.collectAsStateWithLifecycle()
+        connection?.let {
+            BluetoothSettings(it, viewModel::onBluetoothEnabledChanged, viewModel::onBluetoothNameChanged)
+        }
 
-        // 3. Экран «Надёжность»
-        Text(
-            text = stringResource(R.string.settings_reliability_section),
-            style = MaterialTheme.typography.titleLarge,
-            color = MaterialTheme.colorScheme.primary
-        )
+        SettingsSectionHeader(R.string.youtube_section)
+        YouTubeSettings(viewModel)
 
-        Spacer(modifier = Modifier.height(dimens.spacingSm))
+        // Память
+        SettingsSectionHeader(R.string.settings_storage_section)
 
         AppCard(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(role = Role.Button) { showReliability = true }
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Security,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary
-                )
-
-                Spacer(modifier = Modifier.padding(start = dimens.spacingSm))
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = stringResource(R.string.settings_reliability_btn),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = stringResource(R.string.settings_reliability_desc),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                .clip(RoundedCornerShape(dimens.radiusMd))
+                .clickable(role = Role.Button) {
+                    openStorageJob?.cancel()
+                    openStorageJob = scope.launch {
+                        storageViewModel.prepareForDisplay()
+                        showStorage = true
+                    }
                 }
-
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowForward,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(dimens.spacingLg))
-
-        // 4. Воспроизведение
-        Text(
-            text = stringResource(R.string.settings_playback_section),
-            style = MaterialTheme.typography.titleLarge,
-            color = MaterialTheme.colorScheme.primary
-        )
-
-        Spacer(modifier = Modifier.height(dimens.spacingSm))
-
-        AppCard(modifier = Modifier.fillMaxWidth()) {
+        ) {
             Text(
-                text = stringResource(R.string.settings_playback_loop_desc),
-                style = MaterialTheme.typography.bodyLarge,
+                text = stringResource(R.string.settings_storage_btn),
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = stringResource(R.string.settings_storage_desc),
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
 
-        Spacer(modifier = Modifier.height(dimens.spacingLg))
+        // Экран «Надёжность» (над «Обновления»)
+        SettingsSectionHeader(R.string.settings_reliability_section)
 
-        // 5. Проверка обновлений: единственный переключатель. Включение сразу
+        AppCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(dimens.radiusMd))
+                .clickable(role = Role.Button) { showReliability = true }
+        ) {
+            Text(
+                text = stringResource(R.string.settings_reliability_btn),
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = stringResource(R.string.settings_reliability_desc),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        // Проверка обновлений: единственный переключатель. Включение сразу
         // запускает ОДНУ проверку в UpdateRepository — сеть из UI не идёт.
-        Text(
-            text = stringResource(R.string.settings_updates_section),
-            style = MaterialTheme.typography.titleLarge,
-            color = MaterialTheme.colorScheme.primary
-        )
-
-        Spacer(modifier = Modifier.height(dimens.spacingSm))
+        SettingsSectionHeader(R.string.settings_updates_section)
 
         AppCard(modifier = Modifier.fillMaxWidth()) {
             SettingsSwitchRow(
@@ -317,21 +364,20 @@ fun SettingsScreen(
             )
         }
 
-        Spacer(modifier = Modifier.height(dimens.spacingLg))
-
-        // 6. «О приложении»: предупреждение о тестировании, контакт в Telegram,
-        // текущая версия и ссылка на релизы GitHub. ВСЕ статические тексты и
-        // адреса этого блока живут в res/values/help_texts.xml — едином месте
-        // правки справки и ссылок; строка доступного обновления и ссылка на
-        // него — состояние проверки (strings.xml), в экране нет ни адресов,
-        // ни версии.
-        Text(
-            text = stringResource(R.string.help_about_title),
-            style = MaterialTheme.typography.titleLarge,
-            color = MaterialTheme.colorScheme.primary
+        LanguageSettings(
+            selected = appLanguage,
+            onSelected = { language ->
+                if (viewModel.onAppLanguageChanged(language)) {
+                    context.findActivity()?.recreate()
+                }
+            }
         )
 
-        Spacer(modifier = Modifier.height(dimens.spacingSm))
+        // 6. «О приложении»: предупреждение о тестировании, ссылки (Telegram,
+        // сайт, репозиторий GitHub), уведомление о новой версии и текущая версия
+        // в самом низу. Статические тексты и адреса живут в help_texts.xml,
+        // ссылки GitHub — в AppConfig, версия — в AppVersion.
+        SettingsSectionHeader(R.string.help_about_title)
 
         AppCard(modifier = Modifier.fillMaxWidth()) {
             Column(verticalArrangement = Arrangement.spacedBy(dimens.spacingSm)) {
@@ -346,13 +392,15 @@ fun SettingsScreen(
                     url = stringResource(R.string.help_link_telegram_url)
                 )
 
-                if (!appVersion.isNullOrBlank()) {
-                    Text(
-                        text = stringResource(R.string.help_about_version_format, appVersion),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                AppWebLink(
+                    text = stringResource(R.string.help_link_website_label),
+                    url = stringResource(R.string.help_link_website_url)
+                )
+
+                AppWebLink(
+                    text = stringResource(R.string.help_link_github_label),
+                    url = AppConfig.GITHUB_REPOSITORY_URL
+                )
 
                 // Обновление: строка и ссылка на релиз показываются ТОЛЬКО при
                 // включённом переключателе и релизе новее установленной версии.
@@ -376,14 +424,130 @@ fun SettingsScreen(
                     )
                 }
 
-                AppWebLink(
-                    text = stringResource(R.string.help_link_github_label),
-                    // Адрес строится из ЕДИНСТВЕННОЙ константы owner/repo в AppConfig:
-                    // он же нужен проверке обновлений (часть 1), поэтому в ресурсах
-                    // адреса нет.
-                    url = AppConfig.GITHUB_RELEASES_PAGE_URL
-                )
+                if (!appVersion.isNullOrBlank()) {
+                    Text(
+                        text = stringResource(R.string.help_about_version_format, appVersion),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
+        }
+    }
+}
+
+@Composable
+private fun YouTubeSettings(viewModel: SettingsViewModel) {
+    val plugin by viewModel.youtubePlugin.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    var failed by remember(plugin) { mutableStateOf(false) }
+    val enabled by viewModel.youtubeEnabled.collectAsStateWithLifecycle()
+    val dimens = AppTheme.dimens
+    AppCard(modifier = Modifier.fillMaxWidth()) {
+        if (plugin != PluginStatus.AVAILABLE) {
+            Text(
+                stringResource(if (plugin == PluginStatus.MISSING) R.string.youtube_install else R.string.youtube_incompatible),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(dimens.spacingSm))
+            AppWebLink(
+                text = stringResource(R.string.youtube_download_plugin),
+                url = AppConfig.YOUTUBE_PLUGIN_RELEASE_URL,
+                outlinedButton = true
+            )
+            return@AppCard
+        }
+        SettingsSwitchRow(stringResource(R.string.youtube_enabled), enabled, viewModel::setYouTubeEnabled)
+        Text(
+            stringResource(R.string.youtube_description),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (enabled) {
+            val manager = viewModel.youtube
+            val engine by manager.engineState.collectAsStateWithLifecycle()
+            val task by manager.task.collectAsStateWithLifecycle()
+            val updateAllowed by manager.updateAllowed.collectAsStateWithLifecycle(initialValue = false)
+            LaunchedEffect(manager, engine.status) {
+                if (engine.status == EngineStatus.IDLE) manager.initialize()
+            }
+            val retry = engine.status == EngineStatus.INIT_ERROR
+            Spacer(Modifier.height(dimens.spacingMd))
+            Text(
+                stringResource(engine.status.messageRes, engine.version),
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (retry || engine.status == EngineStatus.UPDATE_ERROR) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(Modifier.height(dimens.spacingSm))
+            AppOutlinedButton(
+                text = stringResource(if (retry) R.string.author_retry_action else R.string.youtube_update),
+                onClick = { if (retry) manager.initialize() else manager.update() },
+                enabled = !task.busy && (retry || updateAllowed && engine.status != EngineStatus.UPDATING),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+        Spacer(Modifier.height(dimens.spacingSm))
+        AppOutlinedButton(
+            text = stringResource(R.string.youtube_manage_plugin),
+            onClick = {
+                failed = !PlatformCompat.openPackageDetailsSettings(context, PLUGIN_PACKAGE)
+            },
+            modifier = Modifier.fillMaxWidth()
+        )
+        if (failed) Text(stringResource(R.string.link_open_failed), color = MaterialTheme.colorScheme.error)
+    }
+}
+
+@Composable
+private fun SettingsSectionHeader(@StringRes title: Int, help: HelpTopic? = null) {
+    val dimens = AppTheme.dimens
+    Row(
+        modifier = Modifier.fillMaxWidth()
+            .padding(top = dimens.spacingSm)
+            .heightIn(min = dimens.minTouchTarget),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = stringResource(title),
+            style = MaterialTheme.typography.titleLarge,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.weight(1f, fill = false).padding(vertical = dimens.spacingSm)
+        )
+        if (help != null) HelpIcon(topic = help)
+    }
+}
+
+@Composable
+private fun BluetoothSettings(
+    connection: ScheduleConnection,
+    onEnabledChanged: (Boolean) -> Unit,
+    onNameChanged: (String) -> Unit
+) {
+    val dimens = AppTheme.dimens
+    val rule = connection.settings
+    SettingsSectionHeader(R.string.bluetooth_section)
+    AppCard(modifier = Modifier.fillMaxWidth()) {
+        SettingsSwitchRow(
+            title = stringResource(R.string.bluetooth_switch),
+            checked = rule.enabled,
+            onCheckedChange = onEnabledChanged
+        )
+        Text(
+            text = stringResource(R.string.bluetooth_description),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (rule.enabled) {
+            var name by rememberSaveable { mutableStateOf(rule.deviceName) }
+            fun edit(value: String) {
+                name = value
+                onNameChanged(value)
+            }
+            Spacer(modifier = Modifier.height(dimens.spacingSm))
+            BluetoothDevicePicker(name, connection.connectedNames, ::edit)
+            ScheduleBluetoothStatus(connection)
         }
     }
 }
@@ -413,14 +577,131 @@ private fun SettingsSwitchRow(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
-                checkedTrackColor = MaterialTheme.colorScheme.primary,
-                uncheckedThumbColor = MaterialTheme.colorScheme.outline,
-                uncheckedTrackColor = MaterialTheme.colorScheme.surfaceContainerHigh
-            )
+            colors = appSwitchColors()
         )
     }
+}
+
+@Composable
+private fun LanguageSettings(
+    selected: AppLanguage,
+    onSelected: (AppLanguage) -> Unit
+) {
+    val dimens = AppTheme.dimens
+    var showDialog by rememberSaveable { mutableStateOf(false) }
+    val options = remember {
+        listOf(
+            AppLanguage.SYSTEM to R.string.settings_language_system,
+            AppLanguage.RUSSIAN to R.string.settings_language_russian,
+            AppLanguage.ENGLISH to R.string.settings_language_english
+        )
+    }
+    val selectedLabelRes = options.firstOrNull { it.first == selected }?.second
+        ?: R.string.settings_language_system
+
+    SettingsSectionHeader(R.string.settings_language_section)
+    AppCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(dimens.radiusMd))
+            .clickable(role = Role.Button) { showDialog = true }
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(selectedLabelRes),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = stringResource(R.string.settings_language_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(modifier = Modifier.width(dimens.spacingSm))
+            Icon(
+                imageVector = Icons.Default.ArrowDropDown,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(dimens.iconSizeMd)
+            )
+        }
+    }
+
+    if (showDialog) {
+        AlertDialog(
+            onDismissRequest = { showDialog = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = {
+                Text(
+                    text = stringResource(R.string.settings_language_section),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .selectableGroup()
+                ) {
+                    options.forEach { (language, labelRes) ->
+                        val isSelected = language == selected
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(dimens.radiusSm))
+                                .selectable(
+                                    selected = isSelected,
+                                    role = Role.RadioButton,
+                                    onClick = {
+                                        showDialog = false
+                                        onSelected(language)
+                                    }
+                                )
+                                .heightIn(min = dimens.minTouchTarget)
+                                .padding(horizontal = dimens.spacingXs),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = isSelected,
+                                onClick = null,
+                                colors = RadioButtonDefaults.colors(
+                                    selectedColor = MaterialTheme.colorScheme.primary,
+                                    unselectedColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            )
+                            Spacer(modifier = Modifier.width(dimens.spacingSm))
+                            Text(
+                                text = stringResource(labelRes),
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showDialog = false }) {
+                    Text(
+                        text = stringResource(R.string.btn_cancel),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        )
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }
 
 /**
@@ -430,50 +711,3 @@ private fun SettingsSwitchRow(
  * шрифте: при нехватке ширины она переносится на следующую строку.
  * Все размеры и цвета — только из темы.
  */
-@Composable
-private fun IntervalInputField(
-    label: String,
-    value: String,
-    onValueChange: (String) -> Unit,
-    keyboardActions: KeyboardActions,
-    modifier: Modifier = Modifier
-) {
-    val dimens = AppTheme.dimens
-
-    Column(
-        modifier = modifier
-            .widthIn(max = dimens.settingsFieldMaxWidth)
-            .fillMaxWidth()
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            // Обе подписи занимают минимум две строки: иначе при переносе
-            // длинной подписи соседние поля ряда оказываются на разной высоте.
-            minLines = 2
-        )
-
-        Spacer(modifier = Modifier.height(dimens.spacingXs))
-
-        OutlinedTextField(
-            value = value,
-            onValueChange = onValueChange,
-            keyboardOptions = KeyboardOptions(
-                keyboardType = KeyboardType.Number,
-                imeAction = ImeAction.Done
-            ),
-            keyboardActions = keyboardActions,
-            singleLine = true,
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = MaterialTheme.colorScheme.primary,
-                unfocusedBorderColor = MaterialTheme.colorScheme.outline,
-                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                errorContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-            ),
-            modifier = Modifier.fillMaxWidth()
-        )
-    }
-}

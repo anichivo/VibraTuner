@@ -18,12 +18,15 @@ class AndroidAudioEffectsFactory : AudioEffectsFactory {
 }
 
 private class AndroidEqualizerEffect(private val equalizer: Equalizer) : EqualizerEffect {
-    override val numberOfBands: Int get() = equalizer.numberOfBands.toInt()
+    override val numberOfBands: Int get() = equalizer.numberOfBands.toInt().coerceAtLeast(0)
 
     override fun centerFreqMilliHz(band: Int): Int = equalizer.getCenterFreq(band.toShort())
 
     override fun bandLevelRangeMillibels(): IntRange {
         val range = equalizer.bandLevelRange
+        if (range == null || range.size < 2) {
+            throw IllegalStateException("Equalizer не вернул диапазон полос")
+        }
         return range[0].toInt()..range[1].toInt()
     }
 

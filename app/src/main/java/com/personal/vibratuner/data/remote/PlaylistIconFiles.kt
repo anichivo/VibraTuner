@@ -1,7 +1,7 @@
 package com.personal.vibratuner.data.remote
 
+import com.personal.vibratuner.data.download.TrackDownloadStore
 import java.io.File
-import java.security.MessageDigest
 
 /**
  * Правила хранения и проверки PNG-иконок плейлистов каталога (Stage 2).
@@ -45,8 +45,6 @@ object PlaylistIconFiles {
         0x0A.toByte()
     )
 
-    private val HEX = "0123456789abcdef".toCharArray()
-
     /**
      * Имя файла кеша для разрешённого адреса иконки; `null` — ссылка не https
      * или пустая, кешировать её нельзя.
@@ -54,15 +52,7 @@ object PlaylistIconFiles {
     fun fileNameFor(url: String): String? {
         val trimmed = url.trim()
         if (!trimmed.startsWith(HTTPS_PREFIX, ignoreCase = true)) return null
-        val digest = MessageDigest.getInstance("SHA-256")
-            .digest(trimmed.toByteArray(Charsets.UTF_8))
-        val name = buildString(digest.size * 2) {
-            for (byte in digest) {
-                val value = byte.toInt() and 0xFF
-                append(HEX[value ushr 4])
-                append(HEX[value and 0x0F])
-            }
-        }
+        val name = TrackDownloadStore.sha256Hex(trimmed)
         return "$name.$EXTENSION"
     }
 

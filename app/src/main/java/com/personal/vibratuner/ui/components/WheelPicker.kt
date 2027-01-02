@@ -9,7 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListLayoutInfo
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
@@ -76,10 +77,18 @@ fun WheelPicker(
 
     val dimens = AppTheme.dimens
     val itemHeight = dimens.wheelItemHeight
-    val visibleItems = dimens.wheelPickerVisibleItems.coerceAtLeast(1)
+    val windowHeight = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() }
+    val visibleItems = if (windowHeight < dimens.wheelFullHeightBreakpoint) {
+        dimens.compactWheelVisibleItems
+    } else {
+        dimens.wheelPickerVisibleItems
+    }
     val halfVisibleItems = visibleItems / 2
     val selectedIndex = values.indexOf(selectedValue).coerceAtLeast(0)
-    val listState = rememberLazyListState(initialFirstVisibleItemIndex = selectedIndex)
+    // Выбор уже сохраняет родитель. У портретной и альбомной компоновок
+    // разные позиции в композиции, поэтому вторая сохранённая копия позиции
+    // списка могла перезаписывать выбор при повторном повороте.
+    val listState = remember { LazyListState(firstVisibleItemIndex = selectedIndex) }
     val flingBehavior = rememberSnapFlingBehavior(lazyListState = listState)
 
     // Колбэк и значение читаем через rememberUpdatedState: эффект запускается
@@ -87,7 +96,7 @@ fun WheelPicker(
     val latestSelectedValue by rememberUpdatedState(selectedValue)
     val latestOnSelectedChange by rememberUpdatedState(onSelectedChange)
 
-    val centeredIndex by remember(listState) {
+    val centeredIndexState = remember(listState) {
         derivedStateOf { listState.layoutInfo.centeredItemIndex() }
     }
 
@@ -114,6 +123,18 @@ fun WheelPicker(
             listState.animateScrollToItem(selectedIndex)
         }
     }
+
+    val typography = MaterialTheme.typography
+    val centeredStyle = remember(typography.headlineMedium) {
+        typography.headlineMedium.copy(fontFeatureSettings = "tnum")
+    }
+    val neighborStyle = remember(typography.titleMedium) {
+        typography.titleMedium.copy(fontFeatureSettings = "tnum")
+    }
+    val centeredColor = MaterialTheme.colorScheme.primary
+    val neighborColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(
+        alpha = dimens.wheelPickerNeighborAlpha
+    )
 
     Box(
         modifier = modifier
@@ -159,36 +180,50 @@ fun WheelPicker(
             ) {
                 items(
                     count = values.size,
-                    key = { index -> values[index] }
+                    key = { index -> values[index] },
+                    contentType = { "wheel_item" }
                 ) { index ->
-                    val isCentered = centeredIndex == index
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(itemHeight),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = label(values[index]),
-                            style = if (isCentered) {
-                                MaterialTheme.typography.headlineMedium
-                            } else {
-                                MaterialTheme.typography.titleMedium
-                            },
-                            color = if (isCentered) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant.copy(
-                                    alpha = dimens.wheelPickerNeighborAlpha
-                                )
-                            },
-                            maxLines = 1,
-                            softWrap = false
-                        )
+                    val isCentered by remember(index, centeredIndexState) {
+                        derivedStateOf { centeredIndexState.value == index }
                     }
+                    WheelPickerItem(
+                        text = label(values[index]),
+                        isCentered = isCentered,
+                        itemHeight = itemHeight,
+                        centeredStyle = centeredStyle,
+                        neighborStyle = neighborStyle,
+                        centeredColor = centeredColor,
+                        neighborColor = neighborColor
+                    )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun WheelPickerItem(
+    text: String,
+    isCentered: Boolean,
+    itemHeight: androidx.compose.ui.unit.Dp,
+    centeredStyle: androidx.compose.ui.text.TextStyle,
+    neighborStyle: androidx.compose.ui.text.TextStyle,
+    centeredColor: androidx.compose.ui.graphics.Color,
+    neighborColor: androidx.compose.ui.graphics.Color
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(itemHeight),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            style = if (isCentered) centeredStyle else neighborStyle,
+            color = if (isCentered) centeredColor else neighborColor,
+            maxLines = 1,
+            softWrap = false
+        )
     }
 }
 

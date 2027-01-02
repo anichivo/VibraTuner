@@ -7,10 +7,13 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -25,66 +28,73 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.personal.vibratuner.R
 import com.personal.vibratuner.core.platform.PlatformCompat
 import com.personal.vibratuner.theme.AppTheme
 import com.personal.vibratuner.ui.music.MusicViewModel
 
 /**
- * Один элемент ОБЩЕГО выбора звука. Карточка показывает ТОЛЬКО название
- * (до двух строк), поэтому отличий между треками, встроенными микрозвуками и
- * своими файлами не остаётся — меняется лишь источник данных.
+ * Один элемент ОБЩЕГО выбора звука или плейлиста. Строка показывает название
+ * (до двух строк), необязательную подпись (число треков у плейлиста),
+ * индикатор выбора и кнопку предпрослушивания при наличии [previewUri].
  *
  * @param key стабильный ключ элемента (id трека/плейлиста, `builtin:<id>` или
  *   сохранённый URI своего файла).
- * @param title название звука.
- * @param subtitle необязательная вторая строка (число треков у плейлиста);
- *   у звуков её НЕТ — категории и подписи на карточке не выводятся.
- * @param previewUri URI для предпрослушивания; `null` — кнопка недоступна
- *   (плейлист, «Вся библиотека», неизвестный встроенный звук).
+ * @param title название звука или плейлиста.
+ * @param subtitle необязательная вторая строка (число треков у плейлиста).
+ * @param previewUri URI для предпрослушивания; `null` — кнопка предпросмотра
+ *   не выводится (плейлист, «Вся библиотека», неизвестный встроенный звук).
  * @param enabled `false` — выбрать элемент нельзя (пустой плейлист).
  * @param id числовой id трека/плейлиста для сохранения выбора.
  */
@@ -119,11 +129,11 @@ class SoundPreviewState(
  * файлов — их content-URI: предпросмотр идёт тем же путём координатора.
  */
 @Composable
-fun rememberSoundPreview(model: MusicViewModel): SoundPreviewState {
-    val playingUri by model.previewTrackUri.collectAsState()
-    val available by model.previewAvailable.collectAsState()
-    val onToggle = remember(model) { { uri: String, title: String ->
-        model.onPreviewToggle(uri, title)
+fun rememberSoundPreview(model: MusicViewModel, isMicrosound: Boolean = false): SoundPreviewState {
+    val playingUri by model.previewTrackUri.collectAsStateWithLifecycle()
+    val available by model.previewAvailable.collectAsStateWithLifecycle()
+    val onToggle = remember(model, isMicrosound) { { uri: String, title: String ->
+        model.onPreviewToggle(uri, title, isMicrosound)
     } }
     val onStop = remember(model) { { model.onPreviewStop() } }
     return remember(playingUri, available, onToggle, onStop) {
@@ -137,15 +147,14 @@ fun rememberSoundPreview(model: MusicViewModel): SoundPreviewState {
 }
 
 /**
- * ОБЩЕЕ модальное окно выбора звука: сетка компактных карточек, закреплённая
- * нижняя панель («Отмена»/«Сохранить») и один предпросмотр на всё окно.
- * Используется ВСЕМИ выборами звука/трека приложения (мелодия сеанса,
- * плейлист сеанса, встроенный микрозвук, свой файл) — второго окна быть не
- * должно. Отличаются только заголовок и источник данных.
+ * ОБЩЕЕ модальное окно выбора звука и плейлиста: шапка с заголовком и кнопкой
+ * добавления файла с устройства, прокручиваемый список строк на всю ширину с
+ * предпрослушиванием и закреплённая нижняя панель («Отмена»/«Сохранить»).
+ * Используется всеми выборами звука/трека/плейлиста приложения.
  *
- * Выбор НЕ применяется сразу: нажатие на карточку только отмечает её,
- * «Сохранить» отдаёт выбранный элемент через [onConfirm], «Отмена», свайп/Back
- * и тап вне окна ничего не меняют. Сохранённый звук предвыбран и прокручен в вид.
+ * Выбор НЕ применяется сразу: нажатие на строку только отмечает её,
+ * «Сохранить» отдаёт выбранный элемент через [onConfirm], «Отмена», Back
+ * и тап вне окна ничего не меняют. Сохранённый вариант предвыбран и прокручен в вид.
  *
  * Предпрослушивание останавливается при любом закрытии окна, сохранении,
  * уходе приложения в фон ([LifecycleEventEffect] ON_STOP) и в конце файла
@@ -161,48 +170,44 @@ fun SoundPickerDialog(
     onConfirm: (SoundPickerItem) -> Unit,
     onDismiss: () -> Unit,
     onImport: (() -> Unit)? = null,
+    importedKey: String? = null,
     preview: SoundPreviewState? = null
 ) {
     val dimens = AppTheme.dimens
+    val latestPreview by rememberUpdatedState(preview)
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
 
     // Уход в фон останавливает предпрослушивание; окно остаётся открытым.
     if (preview != null) {
-        LifecycleEventEffect(Lifecycle.Event.ON_STOP) { preview.onStop() }
+        LifecycleEventEffect(Lifecycle.Event.ON_STOP) { latestPreview?.onStop() }
     }
-    // Закрытие/сохранение/уход из композиции: второй проигрывающий карточки нет.
+    // Закрытие/сохранение/уход из композиции: второй проигрывающей строки нет.
     DisposableEffect(Unit) {
-        onDispose { preview?.onStop() }
+        onDispose { latestPreview?.onStop() }
     }
 
-    // Несохранённый выбор. Внешняя смена сохранённого звука (в том числе после
-    // импорта файла) переводит выбор на новый сохранённый элемент.
-    var pendingKey by remember(selectedKey) { mutableStateOf(selectedKey) }
+    // Несохранённый выбор. Импорт файла обновляет только черновик в окне:
+    // данные вызывающего меняются исключительно по «Сохранить».
+    var pendingKey by rememberSaveable(selectedKey) { mutableStateOf(selectedKey) }
+    // Прокручиваем список только при открытии окна (к сохранённому варианту) и
+    // после импорта нового файла — ручной тап по строке список не сдвигает.
+    var scrollTargetKey by rememberSaveable(selectedKey) { mutableStateOf(selectedKey) }
+    LaunchedEffect(importedKey) {
+        if (importedKey != null) {
+            pendingKey = importedKey
+            scrollTargetKey = importedKey
+        }
+    }
     val pendingItem = items.firstOrNull { it.key == pendingKey && it.enabled }
 
-    // Высота сетки: ровно столько рядов, сколько нужно (без пустого «хвоста»),
-    // но не выше предела — тогда список прокручивается. Ряды считаются по
-    // минимальной высоте карточки из Dimens. Part 3: если элементов больше, чем
-    // полных рядов, снизу добавляется видимая полоска следующего ряда — вместе с
-    // полосой прокрутки она показывает, что список продолжается.
-    val rows = ((items.size + dimens.soundPickerColumns - 1) / dimens.soundPickerColumns)
-        .coerceAtLeast(1)
-    val maxVisibleRows = (
-        (dimens.soundPickerGridMaxHeight + dimens.spacingSm) /
-            (dimens.soundPickerCardMinHeight + dimens.spacingSm)
-        ).toInt().coerceAtLeast(1)
-    val visibleRows = rows.coerceAtMost(maxVisibleRows)
-    val rowsHeight = dimens.soundPickerCardMinHeight * visibleRows +
-        dimens.spacingSm * (visibleRows - 1)
-    val gridHeight = if (rows > visibleRows) {
-        rowsHeight + dimens.soundPickerNextRowPeek
-    } else {
-        rowsHeight
-    }
-
-    val gridState = rememberLazyGridState()
-    LaunchedEffect(selectedKey, items.size) {
-        val index = items.indexOfFirst { it.key == selectedKey }
-        if (index >= 0) gridState.scrollToItem(index)
+    val listState = rememberLazyListState()
+    LaunchedEffect(scrollTargetKey, items) {
+        val target = scrollTargetKey ?: return@LaunchedEffect
+        val index = items.indexOfFirst { it.key == target }
+        if (index >= 0) {
+            listState.scrollToItem(index)
+            scrollTargetKey = null
+        }
     }
 
     Dialog(
@@ -212,14 +217,20 @@ fun SoundPickerDialog(
             dismissOnClickOutside = true,
             // Полноэкранное окно с ПЕРВОГО кадра: промежуточного кадра с пустой
             // тёмной поверхностью во весь экран не бывает.
-            usePlatformDefaultWidth = false
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
         )
     ) {
         PickerWindowChrome()
+        val window = LocalWindowInfo.current.containerSize
+        val short = with(LocalDensity.current) { window.height.toDp() < dimens.compactHeightBreakpoint }
+        val narrow = with(LocalDensity.current) { window.width.toDp() < dimens.compactWidthBreakpoint }
+        val inset = if (short || narrow) dimens.spacingSm else dimens.spacingMd
+        val sectionGap = if (short) dimens.spacingSm else dimens.spacingMd
 
         var appeared by remember { mutableStateOf(false) }
         LaunchedEffect(Unit) { appeared = true }
-        val appearProgress by animateFloatAsState(
+        val appearProgressState = animateFloatAsState(
             targetValue = if (appeared) 1f else 0f,
             animationSpec = tween(
                 durationMillis = dimens.soundPickerAppearDurationMs,
@@ -227,17 +238,18 @@ fun SoundPickerDialog(
             ),
             label = "soundPickerAppear"
         )
-        val scale = dimens.soundPickerAppearInitialScale +
-            (1f - dimens.soundPickerAppearInitialScale) * appearProgress
+        val initialScale = dimens.soundPickerAppearInitialScale
+        val scrimColor = MaterialTheme.colorScheme.scrim
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .background(scrimColor.copy(alpha = dimens.soundPickerScrimAlpha * appearProgressState.value))
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 // Полноэкранное окно диалога не даёт платформе поймать «внешний»
                 // тап — закрываем окно тапом по пустому месту сами.
-                .pointerInput(Unit) { detectTapGestures { onDismiss() } }
-                .padding(dimens.spacingLg),
+                .pointerInput(Unit) { detectTapGestures { latestOnDismiss() } }
+                .padding(inset),
             contentAlignment = Alignment.Center
         ) {
             Surface(
@@ -251,111 +263,110 @@ fun SoundPickerDialog(
                     .widthIn(max = dimens.soundPickerMaxWidth)
                     .fillMaxWidth()
                     .graphicsLayer {
-                        alpha = appearProgress
+                        val progress = appearProgressState.value
+                        val scale = initialScale + (1f - initialScale) * progress
+                        alpha = progress
                         scaleX = scale
                         scaleY = scale
                     }
                     // Поверхность поглощает тапы: они не закрывают окно.
                     .pointerInput(Unit) { detectTapGestures { } }
             ) {
-                Column(modifier = Modifier.padding(dimens.spacingLg)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    // Закреплённая шапка: заголовок на всю ширину и, если доступно,
+                    // отдельная заметная кнопка добавления аудиофайла с устройства.
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(
+                                start = inset,
+                                end = inset,
+                                top = inset,
+                                bottom = sectionGap
+                            )
                     ) {
                         Text(
                             text = title,
                             style = MaterialTheme.typography.titleLarge,
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
+                            overflow = TextOverflow.Ellipsis
                         )
-
-                        // Импорт своего звука: одна компактная вторичная кнопка,
-                        // стоящая одинаково во всех окнах выбора. Открывает
-                        // ПРЕЖНИЙ поток импорта (SAF), логика не переписана.
                         if (onImport != null) {
-                            Spacer(modifier = Modifier.width(dimens.spacingSm))
-                            TextButton(
-                                onClick = onImport,
-                                modifier = Modifier.defaultMinSize(
-                                    minHeight = dimens.minTouchTarget
-                                )
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Add,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(dimens.iconSizeSm)
-                                )
-                                Spacer(modifier = Modifier.width(dimens.spacingXs))
-                                Text(
-                                    text = stringResource(R.string.sound_picker_import),
-                                    style = MaterialTheme.typography.labelLarge
-                                )
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(dimens.spacingMd))
-
-                    LazyVerticalGrid(
-                        columns = GridCells.Fixed(dimens.soundPickerColumns),
-                        state = gridState,
-                        horizontalArrangement = Arrangement.spacedBy(dimens.spacingSm),
-                        verticalArrangement = Arrangement.spacedBy(dimens.spacingSm),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            // Вес БЕЗ заполнения: сетка получает не больше
-                            // свободного места окна, поэтому на маленьком экране,
-                            // в горизонтальной ориентации и при крупном системном
-                            // шрифте шапка и кнопки остаются видны, а на обычном
-                            // телефоне сетка растёт до новой высоты из Dimens.
-                            .weight(1f, fill = false)
-                            .height(gridHeight)
-                            // Тонкая полоса прокрутки справа: появляется только
-                            // когда содержимое больше окна.
-                            .scrollIndicator(gridState)
-                    ) {
-                        items(items = items, key = { it.key }) { item ->
-                            SoundPickerCard(
-                                item = item,
-                                selected = item.key == pendingKey,
-                                preview = preview,
-                                onSelect = {
-                                    if (item.enabled) pendingKey = item.key
-                                }
+                            Spacer(modifier = Modifier.height(dimens.spacingSm))
+                            SoundPickerImportButton(
+                                label = stringResource(R.string.sound_picker_import),
+                                onClick = onImport
                             )
                         }
-                        if (items.isEmpty()) {
-                            item(span = { GridItemSpan(maxLineSpan) }) {
-                                Text(
-                                    text = emptyText,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.fillMaxWidth()
+                    }
+
+                    HorizontalDivider(
+                        thickness = dimens.cardBorderWidth,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+
+                    if (items.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = inset, vertical = dimens.spacingLg),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = emptyText,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            state = listState,
+                            contentPadding = PaddingValues(
+                                horizontal = inset,
+                                vertical = dimens.spacingSm
+                            ),
+                            verticalArrangement = Arrangement.spacedBy(dimens.spacingSm),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .selectableGroup()
+                                // Вес БЕЗ заполнения: список занимает ровно нужную высоту
+                                // и не выталкивает шапку/кнопки на низких экранах и при
+                                // крупном шрифте; длинный список прокручивается.
+                                .weight(1f, fill = false)
+                                .heightIn(max = dimens.soundPickerListMaxHeight)
+                                .scrollIndicator(listState)
+                        ) {
+                            items(items = items, key = { it.key }) { item ->
+                                SoundPickerRow(
+                                    item = item,
+                                    selected = item.key == pendingKey,
+                                    preview = preview,
+                                    onSelect = {
+                                        if (item.enabled) pendingKey = item.key
+                                    }
                                 )
                             }
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(dimens.spacingMd))
+                    HorizontalDivider(
+                        thickness = dimens.cardBorderWidth,
+                        color = MaterialTheme.colorScheme.outline
+                    )
 
-                    // Закреплённая нижняя панель: всегда видна, список не прокручивает её.
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.End,
-                        modifier = Modifier.fillMaxWidth()
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = inset, vertical = dimens.spacingSm)
                     ) {
-                        AppOutlinedButton(
-                            text = stringResource(R.string.sound_picker_cancel),
-                            onClick = onDismiss
-                        )
-                        Spacer(modifier = Modifier.width(dimens.spacingSm))
-                        AppPrimaryButton(
-                            text = stringResource(R.string.sound_picker_save),
+                        DialogActions(
+                            cancelLabel = stringResource(R.string.sound_picker_cancel),
+                            confirmLabel = stringResource(R.string.sound_picker_save),
+                            onDismiss = onDismiss,
                             enabled = pendingItem != null,
-                            onClick = { pendingItem?.let(onConfirm) }
+                            onConfirm = { pendingItem?.let(onConfirm) }
                         )
                     }
                 }
@@ -365,59 +376,120 @@ fun SoundPickerDialog(
 }
 
 /**
- * Компактная карточка сетки: название (до двух строк), необязательная вторая
- * строка и кнопка предпросмотра. Выбранная карточка — рамкой `primary` 2 dp и
- * галочкой, невыбранная — нейтральной рамкой темы; смена состояния — плавная
- * (150 мс), без сдвига разметки: слот галочки зарезервирован всегда.
+ * Полноширинная кнопка добавления своего аудиофайла из памяти устройства:
+ * всегда закреплена в шапке окна, не сжимается до одинокого «+» на крупном шрифте
+ * и визуально не спорит с основной акцентной кнопкой «Сохранить» внизу.
  */
 @Composable
-private fun SoundPickerCard(
+private fun SoundPickerImportButton(
+    label: String,
+    onClick: () -> Unit
+) {
+    val dimens = AppTheme.dimens
+    val shape = RoundedCornerShape(dimens.radiusMd)
+    Surface(
+        shape = shape,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(
+            dimens.cardBorderWidth,
+            MaterialTheme.colorScheme.outline
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .clickable(role = Role.Button, onClick = onClick)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = dimens.minTouchTarget)
+                .padding(horizontal = dimens.spacingMd, vertical = dimens.spacingSm)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Add,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(dimens.iconSizeSm)
+            )
+            Spacer(modifier = Modifier.width(dimens.spacingSm))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/**
+ * Полноширинная строка выбора: слева индикатор выбора (круг с галочкой),
+ * по центру название (до двух строк) и необязательная подпись, справа кнопка
+ * предпрослушивания (только у элементов с [SoundPickerItem.previewUri]).
+ * Смена состояния плавная (150 мс) и без сдвига разметки.
+ */
+@Composable
+private fun SoundPickerRow(
     item: SoundPickerItem,
     selected: Boolean,
     preview: SoundPreviewState?,
     onSelect: () -> Unit
 ) {
     val dimens = AppTheme.dimens
+    val colors = MaterialTheme.colorScheme
+    val isPreviewing = preview != null &&
+        item.previewUri != null &&
+        preview.playingUri == item.previewUri
+    val showPreviewButton = preview != null && item.previewUri != null
+
     val borderColor by animateColorAsState(
-        targetValue = if (selected) {
-            MaterialTheme.colorScheme.primary
-        } else {
-            MaterialTheme.colorScheme.outline
+        targetValue = when {
+            selected -> colors.primary
+            isPreviewing -> colors.tertiary
+            else -> colors.outline
         },
         animationSpec = tween(durationMillis = dimens.soundPickerSelectionAnimationMs),
         label = "soundPickerBorderColor"
     )
     val containerColor by animateColorAsState(
         targetValue = if (selected) {
-            MaterialTheme.colorScheme.surfaceContainerHighest
+            colors.surfaceContainerHighest
         } else {
-            MaterialTheme.colorScheme.surfaceContainer
+            colors.surfaceContainer
         },
         animationSpec = tween(durationMillis = dimens.soundPickerSelectionAnimationMs),
         label = "soundPickerContainerColor"
     )
-    val isPreviewing = preview != null &&
-        item.previewUri != null &&
-        preview.playingUri == item.previewUri
     val titleColor = if (item.enabled) {
-        MaterialTheme.colorScheme.onSurface
+        colors.onSurface
     } else {
-        MaterialTheme.colorScheme.onSurfaceVariant
+        colors.onSurfaceVariant.copy(alpha = dimens.disabledContentAlpha)
+    }
+    val subtitleColor = if (item.enabled) {
+        colors.onSurfaceVariant
+    } else {
+        colors.onSurfaceVariant.copy(alpha = dimens.disabledContentAlpha)
     }
 
+    val shape = RoundedCornerShape(dimens.radiusMd)
     Surface(
-        shape = RoundedCornerShape(dimens.radiusMd),
+        shape = shape,
         color = containerColor,
         border = BorderStroke(
             if (selected) dimens.soundPickerSelectedBorderWidth else dimens.cardBorderWidth,
             borderColor
         ),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
     ) {
-        Column(
-            verticalArrangement = Arrangement.SpaceBetween,
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
-                // Выбор — тап по телу карточки; состояние выбора доступно
+                // Выбор — тап по строке; состояние выбора доступно
                 // экранному диктору (selectable + selected).
                 .selectable(
                     selected = selected,
@@ -426,92 +498,168 @@ private fun SoundPickerCard(
                     onClick = onSelect
                 )
                 .fillMaxWidth()
-                .heightIn(min = dimens.soundPickerCardMinHeight)
-                .padding(dimens.spacingSm)
+                .defaultMinSize(minHeight = dimens.soundPickerRowMinHeight)
+                .padding(
+                    start = dimens.spacingMd,
+                    end = if (showPreviewButton) dimens.spacingXs else dimens.spacingMd,
+                    top = dimens.spacingSm,
+                    bottom = dimens.spacingSm
+                )
         ) {
-            Row(verticalAlignment = Alignment.Top) {
-                Column(modifier = Modifier.weight(1f)) {
+            SelectionRadioIndicator(
+                selected = selected,
+                enabled = item.enabled
+            )
+
+            Spacer(modifier = Modifier.width(dimens.spacingMd))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = item.title,
+                    style = MaterialTheme.typography.bodyLarge.copy(
+                        fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal
+                    ),
+                    color = titleColor,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (item.subtitle != null) {
+                    Spacer(modifier = Modifier.height(dimens.spacingXs))
                     Text(
-                        text = item.title,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = titleColor,
-                        maxLines = 2,
+                        text = item.subtitle,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = subtitleColor,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (item.subtitle != null) {
-                        Text(
-                            text = item.subtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-                // Слот галочки зарезервирован всегда — название не «прыгает».
-                Box(
-                    modifier = Modifier.size(dimens.iconSizeSm),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (selected) {
-                        Icon(
-                            imageVector = Icons.Default.Check,
-                            contentDescription = stringResource(R.string.sound_picker_selected),
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(dimens.iconSizeSm)
-                        )
-                    }
                 }
             }
 
-            if (preview != null) {
-                Row(
-                    horizontalArrangement = Arrangement.End,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    IconButton(
-                        // Пока играет музыка/микрозвук/сеанс, прослушивание
-                        // недоступно: кнопка приглушена вместо «мёртвого» нажатия.
-                        enabled = item.previewUri != null &&
-                            (preview.available || isPreviewing),
-                        onClick = {
-                            val uri = item.previewUri ?: return@IconButton
-                            if (isPreviewing) preview.onStop() else preview.onToggle(uri, item.title)
-                        },
-                        colors = IconButtonDefaults.iconButtonColors(
-                            contentColor = if (isPreviewing) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                        )
-                    ) {
-                        Icon(
-                            imageVector = if (isPreviewing) {
-                                Icons.Default.Pause
-                            } else {
-                                Icons.Default.PlayArrow
-                            },
-                            contentDescription = stringResource(
-                                if (isPreviewing) {
-                                    R.string.sound_picker_preview_pause
-                                } else {
-                                    R.string.sound_picker_preview_play
-                                }
-                            )
-                        )
+            if (showPreviewButton) {
+                val activePreview = preview!!
+                val previewUri = item.previewUri!!
+                Spacer(modifier = Modifier.width(dimens.spacingXs))
+                PreviewPlayButton(
+                    isPreviewing = isPreviewing,
+                    enabled = activePreview.available || isPreviewing,
+                    selectedRow = selected,
+                    onClick = {
+                        if (isPreviewing) {
+                            activePreview.onStop()
+                        } else {
+                            activePreview.onToggle(previewUri, item.title)
+                        }
                     }
-                }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SelectionRadioIndicator(
+    selected: Boolean,
+    enabled: Boolean
+) {
+    val dimens = AppTheme.dimens
+    val colors = MaterialTheme.colorScheme
+    val fill by animateColorAsState(
+        targetValue = if (selected) colors.primary else Color.Transparent,
+        animationSpec = tween(durationMillis = dimens.soundPickerSelectionAnimationMs),
+        label = "soundPickerRadioFill"
+    )
+    val ringColor by animateColorAsState(
+        targetValue = when {
+            selected -> colors.primary
+            enabled -> colors.onSurfaceVariant
+            else -> colors.onSurfaceVariant.copy(alpha = dimens.disabledContentAlpha)
+        },
+        animationSpec = tween(durationMillis = dimens.soundPickerSelectionAnimationMs),
+        label = "soundPickerRadioRing"
+    )
+
+    Surface(
+        shape = CircleShape,
+        color = fill,
+        border = BorderStroke(dimens.soundPickerRadioBorderWidth, ringColor),
+        modifier = Modifier.size(dimens.soundPickerRadioSize)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = null,
+                    tint = colors.onPrimary,
+                    modifier = Modifier.size(dimens.soundPickerRadioCheckSize)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PreviewPlayButton(
+    isPreviewing: Boolean,
+    enabled: Boolean,
+    selectedRow: Boolean,
+    onClick: () -> Unit
+) {
+    val dimens = AppTheme.dimens
+    val colors = MaterialTheme.colorScheme
+    val badgeColor by animateColorAsState(
+        targetValue = when {
+            isPreviewing -> colors.primary
+            !enabled -> colors.surfaceContainerHigh.copy(alpha = dimens.disabledContentAlpha)
+            selectedRow -> colors.surfaceContainerHigh
+            else -> colors.surfaceContainerHighest
+        },
+        animationSpec = tween(durationMillis = dimens.soundPickerSelectionAnimationMs),
+        label = "soundPickerPreviewContainer"
+    )
+    val iconColor by animateColorAsState(
+        targetValue = when {
+            isPreviewing -> colors.onPrimary
+            enabled -> colors.onSurface
+            else -> colors.onSurfaceVariant.copy(alpha = dimens.disabledContentAlpha)
+        },
+        animationSpec = tween(durationMillis = dimens.soundPickerSelectionAnimationMs),
+        label = "soundPickerPreviewIcon"
+    )
+
+    // Внешняя область нажатия 48 dp: легко попасть пальцем и не перепутать с выбором строки.
+    IconButton(
+        enabled = enabled,
+        onClick = onClick,
+        modifier = Modifier.size(dimens.minTouchTarget)
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = badgeColor,
+            modifier = Modifier.size(dimens.soundPickerPreviewButtonSize)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = if (isPreviewing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                    contentDescription = stringResource(
+                        if (isPreviewing) {
+                            R.string.sound_picker_preview_pause
+                        } else {
+                            R.string.sound_picker_preview_play
+                        }
+                    ),
+                    tint = iconColor,
+                    modifier = Modifier.size(dimens.iconSizeSm)
+                )
             }
         }
     }
 }
 
 /**
- * Настройка окна выбора: окно открывается ПОВЕРХ редактора, поэтому ему не нужны
- * ни собственное системное затемнение, ни системная анимация окна (иначе экран
- * на кадр темнеет до появления содержимого). Заодно отключается принудительный
- * контрастный scrim навбара: у окна диалога он свой.
+ * Настройка окна выбора: окно открывается ПОВЕРХ редактора или экрана, поэтому
+ * системное затемнение и системная анимация окна отключены (иначе экран на кадр
+ * темнеет до появления содержимого). Плавное затемнение рисуется в Compose
+ * синхронно с появлением карточки.
  */
 @Composable
 private fun PickerWindowChrome() {
@@ -521,12 +669,16 @@ private fun PickerWindowChrome() {
         window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
         window.setDimAmount(0f)
         window.setWindowAnimations(0)
-        PlatformCompat.disableNavigationBarContrastEnforced(window)
+        PlatformCompat.configureEdgeToEdgeDialogWindow(window)
+        WindowCompat.getInsetsController(window, view).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
     }
 }
 
 /** Окно Compose-диалога: им является `DialogLayout` (реализует `DialogWindowProvider`). */
-private fun View.findDialogWindow(): android.view.Window? {
+internal fun View.findDialogWindow(): android.view.Window? {
     var current: Any? = this
     while (current != null) {
         if (current is DialogWindowProvider) return current.window

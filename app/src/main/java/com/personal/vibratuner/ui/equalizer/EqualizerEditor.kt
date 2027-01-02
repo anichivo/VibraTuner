@@ -19,7 +19,8 @@ enum class EqualizerControl {
     BASS,
     TREBLE,
     OVERBOOST,
-    SPEED
+    SPEED,
+    ECHO_DELAY
 }
 
 /**
@@ -57,21 +58,17 @@ class EqualizerEditor(
     private var persisted = EqualizerSettings.DEFAULT
 
     private var pendingEnabled: Boolean? = null
-    private var pendingBoostSystemVolume: Boolean? = null
     private val pendingSliders = mutableMapOf<EqualizerControl, Float>()
 
     private val writeMutex = Mutex()
     private var debounceJob: Job? = null
-    private var dragControl: EqualizerControl? = null
+    private val dirtyControls = linkedSetOf<EqualizerControl>()
 
     init {
         scope.launch {
             repository.settings.collect { value ->
                 persisted = value
                 if (pendingEnabled == value.enabled) pendingEnabled = null
-                if (pendingBoostSystemVolume == value.boostSystemVolume) {
-                    pendingBoostSystemVolume = null
-                }
                 val iterator = pendingSliders.entries.iterator()
                 while (iterator.hasNext()) {
                     val entry = iterator.next()
@@ -89,28 +86,29 @@ class EqualizerEditor(
         write { repository.setEnabled(enabled) }
     }
 
-    /** Переключатель «максимальная системная громкость» сохраняется сразу. */
-    fun setBoostSystemVolume(boost: Boolean) {
-        pendingBoostSystemVolume = boost
-        publish()
-        write { repository.setBoostSystemVolume(boost) }
+    fun setScheduledFromMax(fromMax: Boolean) {
+        write { repository.setScheduledFromMax(fromMax) }
     }
 
     /**
-     * Пресет меняет только bass/treble/overboost. Незаписанная протяжка по
+     * Пресет меняет bass/treble/overboost/echoDelayMs. Незаписанная протяжка по
      * этим же полям отменяется, чтобы не перезаписать пресет старым значением.
      */
     fun selectPreset(preset: EqualizerPreset) {
-        val dragging = dragControl
-        if (dragging != null && dragging in TONE_CONTROLS) cancelDebounce()
+        dirtyControls.removeAll(PRESET_CONTROLS)
+        if (dirtyControls.isEmpty()) cancelDebounceJob()
         pendingSliders[EqualizerControl.BASS] = preset.bassPercent.toFloat()
         pendingSliders[EqualizerControl.TREBLE] = preset.treblePercent.toFloat()
         pendingSliders[EqualizerControl.OVERBOOST] = preset.overboostPercent.toFloat()
+        pendingSliders[EqualizerControl.ECHO_DELAY] = preset.echoDelayMs.toFloat()
         publish()
         write {
-            repository.setBassPercent(preset.bassPercent)
-            repository.setTreblePercent(preset.treblePercent)
-            repository.setOverboostPercent(preset.overboostPercent)
+            repository.applyPreset(
+                bassPercent = preset.bassPercent,
+                treblePercent = preset.treblePercent,
+                overboostPercent = preset.overboostPercent,
+                echoDelayMs = preset.echoDelayMs
+            )
         }
     }
 
@@ -122,23 +120,29 @@ class EqualizerEditor(
     fun onSliderChanged(control: EqualizerControl, rawValue: Float) {
         val value = normalize(control, rawValue)
         pendingSliders[control] = value
-        dragControl = control
+        dirtyControls.add(control)
         publish()
         scheduleDebouncedWrite()
     }
 
-    /** Конец жеста: последнее значение записывается немедленно. */
+    /** Конец жеста: все незаписанные значения записываются немедленно. */
     fun onSliderChangeFinished() {
-        val control = dragControl ?: return
-        val value = pendingSliders[control]
-        cancelDebounce()
-        if (value != null) write { writeSlider(control, value) }
+        val batch = drainDirtySliders()
+        cancelDebounceJob()
+        if (batch.isNotEmpty()) {
+            write {
+                for ((control, value) in batch) {
+                    writeSlider(control, value)
+                }
+            }
+        }
     }
 
     /** Сброс одного регулятора к значению по умолчанию (сразу сохраняется). */
     fun reset(control: EqualizerControl) {
         val value = defaultSliderValue(control)
-        if (dragControl == control) cancelDebounce()
+        dirtyControls.remove(control)
+        if (dirtyControls.isEmpty()) cancelDebounceJob()
         pendingSliders[control] = value
         publish()
         write { writeSlider(control, value) }
@@ -148,20 +152,35 @@ class EqualizerEditor(
 
     private fun scheduleDebouncedWrite() {
         // Conflated: пока таймер уже идёт, новое значение лишь заменяет
-        // предыдущее в pendingSliders; отдельная запись не создаётся.
+        // предыдущее в pendingSliders; если правки пришли во время IO-записи,
+        // цикл ниже подхватит их в следующей итерации.
         if (debounceJob?.isActive == true) return
         debounceJob = scope.launch {
-            delay(debounceMillis)
-            val control = dragControl ?: return@launch
-            val value = pendingSliders[control] ?: return@launch
-            writeMutex.withLock { writeSlider(control, value) }
+            while (dirtyControls.isNotEmpty()) {
+                delay(debounceMillis)
+                val batch = drainDirtySliders()
+                if (batch.isEmpty()) break
+                writeMutex.withLock {
+                    for ((control, value) in batch) {
+                        writeSlider(control, value)
+                    }
+                }
+            }
         }
     }
 
-    private fun cancelDebounce() {
+    private fun drainDirtySliders(): List<Pair<EqualizerControl, Float>> {
+        if (dirtyControls.isEmpty()) return emptyList()
+        val batch = dirtyControls.mapNotNull { control ->
+            pendingSliders[control]?.let { value -> control to value }
+        }
+        dirtyControls.clear()
+        return batch
+    }
+
+    private fun cancelDebounceJob() {
         debounceJob?.cancel()
         debounceJob = null
-        dragControl = null
     }
 
     private fun write(block: suspend () -> Unit) {
@@ -174,6 +193,7 @@ class EqualizerEditor(
             EqualizerControl.TREBLE -> repository.setTreblePercent(value.roundToInt())
             EqualizerControl.OVERBOOST -> repository.setOverboostPercent(value.roundToInt())
             EqualizerControl.SPEED -> repository.setSpeed(value)
+            EqualizerControl.ECHO_DELAY -> repository.setEchoDelayMs(value.roundToInt())
         }
     }
 
@@ -186,7 +206,6 @@ class EqualizerEditor(
     private fun displaySettings(base: EqualizerSettings): EqualizerSettings {
         var result = base
         pendingEnabled?.let { result = result.copy(enabled = it) }
-        pendingBoostSystemVolume?.let { result = result.copy(boostSystemVolume = it) }
         pendingSliders.forEach { (control, value) ->
             result = when (control) {
                 EqualizerControl.BASS -> result.copy(
@@ -211,6 +230,7 @@ class EqualizerEditor(
                 )
 
                 EqualizerControl.SPEED -> result.copy(speed = value)
+                EqualizerControl.ECHO_DELAY -> result.copy(echoDelayMs = value.roundToInt())
             }
         }
         return result
@@ -235,6 +255,10 @@ class EqualizerEditor(
             )
             .toFloat()
 
+        EqualizerControl.ECHO_DELAY -> rawValue.roundToInt()
+            .coerceIn(EqualizerSettings.ECHO_DELAY_MIN_MS, EqualizerSettings.ECHO_DELAY_MAX_MS)
+            .toFloat()
+
         EqualizerControl.SPEED -> when {
             rawValue.isNaN() -> EqualizerSettings.DEFAULT_SPEED
             else -> rawValue.coerceIn(EqualizerSettings.SPEED_MIN, EqualizerSettings.SPEED_MAX)
@@ -250,6 +274,7 @@ class EqualizerEditor(
         EqualizerControl.TREBLE -> pendingValue.roundToInt() == settings.treblePercent
         EqualizerControl.OVERBOOST -> pendingValue.roundToInt() == settings.overboostPercent
         EqualizerControl.SPEED -> abs(pendingValue - settings.speed) < SPEED_EPSILON
+        EqualizerControl.ECHO_DELAY -> pendingValue.roundToInt() == settings.echoDelayMs
     }
 
     private fun defaultSliderValue(control: EqualizerControl): Float = when (control) {
@@ -257,6 +282,7 @@ class EqualizerEditor(
         EqualizerControl.TREBLE -> EqualizerSettings.TONE_NEUTRAL_PERCENT.toFloat()
         EqualizerControl.OVERBOOST -> EqualizerSettings.OVERBOOST_MIN_PERCENT.toFloat()
         EqualizerControl.SPEED -> EqualizerSettings.DEFAULT_SPEED
+        EqualizerControl.ECHO_DELAY -> EqualizerSettings.DEFAULT_ECHO_DELAY_MS.toFloat()
     }
 
     companion object {
@@ -265,7 +291,11 @@ class EqualizerEditor(
 
         private const val SPEED_EPSILON = 0.0001f
 
-        private val TONE_CONTROLS =
-            setOf(EqualizerControl.BASS, EqualizerControl.TREBLE, EqualizerControl.OVERBOOST)
+        private val PRESET_CONTROLS = setOf(
+            EqualizerControl.BASS,
+            EqualizerControl.TREBLE,
+            EqualizerControl.OVERBOOST,
+            EqualizerControl.ECHO_DELAY
+        )
     }
 }

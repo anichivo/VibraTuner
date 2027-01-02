@@ -1,5 +1,6 @@
 package com.personal.vibratuner.ui.settings
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -23,14 +25,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
@@ -44,34 +46,34 @@ import com.personal.vibratuner.ui.components.AppOutlinedButton
 fun ReliabilityScreen(
     contentPadding: PaddingValues,
     onBack: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    viewModel: SettingsViewModel = viewModel()
 ) {
     val context = LocalContext.current
     val dimens = AppTheme.dimens
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    var canScheduleExact by remember { mutableStateOf(PlatformCompat.canScheduleExactAlarms(context)) }
-    var hasNotifications by remember { mutableStateOf(PlatformCompat.hasNotificationPermission(context)) }
-    var isIgnoringBattery by remember { mutableStateOf(PlatformCompat.isIgnoringBatteryOptimizations(context)) }
-
-    // Обновление статусов при возврате на экран из настроек системы
-    LaunchedEffect(lifecycleOwner) {
+    // Статус прогревается заранее в Activity-scoped SettingsViewModel, поэтому
+    // первый кадр рисуется сразу без пустой вспышки, а при возврате из системных
+    // настроек обновляется в фоне на Dispatchers.IO.
+    val status by viewModel.reliabilityStatus.collectAsStateWithLifecycle()
+    LaunchedEffect(lifecycleOwner, viewModel) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            canScheduleExact = PlatformCompat.canScheduleExactAlarms(context)
-            hasNotifications = PlatformCompat.hasNotificationPermission(context)
-            isIgnoringBattery = PlatformCompat.isIgnoringBatteryOptimizations(context)
+            viewModel.refreshReliabilityStatus()
         }
     }
 
+    BackHandler(onBack = onBack)
+
     val isAndroid13Plus = remember { PlatformCompat.isExactAlarmFixedBySystem() }
-    val isNotificationPermissionRequired = remember { PlatformCompat.canRequestNotificationPermission() }
+    val isNotificationPermissionRequired = remember { PlatformCompat.notificationPermission() != null }
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .consumeWindowInsets(contentPadding)
-            .padding(contentPadding)
             .verticalScroll(rememberScrollState())
+            .padding(contentPadding)
             .padding(dimens.spacingMd)
     ) {
         Row(
@@ -94,29 +96,35 @@ fun ReliabilityScreen(
 
         Spacer(modifier = Modifier.height(dimens.spacingLg))
 
+        val snapshot = status ?: return@Column
+        val canScheduleExact = snapshot.exactAlarms
+        val isIgnoringBattery = snapshot.ignoringBattery
         // 1. Точные будильники
         val exactAlarmTitle = stringResource(R.string.reliability_exact_alarm_title)
-        val exactAlarmStatus = if (isAndroid13Plus) {
+        val exactAlarmStatus = if (isAndroid13Plus && canScheduleExact) {
             stringResource(R.string.reliability_exact_alarm_granted_fixed)
         } else if (canScheduleExact) {
             stringResource(R.string.reliability_exact_alarm_granted)
         } else {
             stringResource(R.string.reliability_exact_alarm_denied)
         }
-        val exactAlarmDesc = if (isAndroid13Plus || canScheduleExact) {
+        val exactAlarmDesc = if (canScheduleExact) {
             stringResource(R.string.reliability_exact_alarm_desc_granted)
         } else {
             stringResource(R.string.reliability_exact_alarm_desc_denied)
         }
-        val exactAlarmGranted = isAndroid13Plus || canScheduleExact
 
         StatusCard(
             icon = Icons.Default.Alarm,
             title = exactAlarmTitle,
             status = exactAlarmStatus,
-            isSuccess = exactAlarmGranted,
+            isSuccess = canScheduleExact,
             description = exactAlarmDesc,
-            buttonText = if (!isAndroid13Plus) stringResource(R.string.reliability_btn_grant_exact) else null,
+            buttonText = if (!canScheduleExact) {
+                stringResource(if (isAndroid13Plus) R.string.reliability_btn_open_settings else R.string.reliability_btn_grant_exact)
+            } else {
+                null
+            },
             onButtonClick = { PlatformCompat.openExactAlarmSettings(context) }
         )
 
@@ -124,29 +132,28 @@ fun ReliabilityScreen(
 
         // 2. Уведомления
         val notifTitle = stringResource(R.string.reliability_notifications_title)
-        val notifStatus = if (!isNotificationPermissionRequired) {
-            stringResource(R.string.reliability_notifications_not_needed)
-        } else if (hasNotifications) {
-            stringResource(R.string.reliability_notifications_granted)
-        } else {
-            stringResource(R.string.reliability_notifications_denied)
+        val notifStatus = when {
+            !snapshot.permissionGranted -> R.string.reliability_notifications_denied
+            snapshot.notificationsEnabled == null -> R.string.reliability_notifications_unknown
+            !snapshot.notificationsEnabled -> R.string.reliability_notifications_blocked
+            !isNotificationPermissionRequired -> R.string.reliability_notifications_not_needed
+            else -> R.string.reliability_notifications_granted
         }
-        val notifDesc = if (!isNotificationPermissionRequired) {
-            stringResource(R.string.reliability_notifications_desc_android12)
-        } else if (hasNotifications) {
-            stringResource(R.string.reliability_notifications_desc_granted)
-        } else {
-            stringResource(R.string.reliability_notifications_desc_denied)
+        val notifSuccess = snapshot.permissionGranted && snapshot.notificationsEnabled == true
+        val notifDesc = when {
+            !snapshot.permissionGranted -> R.string.reliability_notifications_desc_denied
+            !notifSuccess -> R.string.reliability_notifications_desc_check
+            !isNotificationPermissionRequired -> R.string.reliability_notifications_desc_android12
+            else -> R.string.reliability_notifications_desc_granted
         }
-        val notifSuccess = !isNotificationPermissionRequired || hasNotifications
 
         StatusCard(
             icon = Icons.Default.Notifications,
             title = notifTitle,
-            status = notifStatus,
+            status = stringResource(notifStatus),
             isSuccess = notifSuccess,
-            description = notifDesc,
-            buttonText = if (isNotificationPermissionRequired && !hasNotifications) {
+            description = stringResource(notifDesc),
+            buttonText = if (!notifSuccess) {
                 stringResource(R.string.reliability_btn_open_settings)
             } else null,
             onButtonClick = { PlatformCompat.openNotificationSettings(context) }
@@ -204,7 +211,7 @@ private fun StatusCard(
                     tint = if (isSuccess) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
                 )
 
-                Spacer(modifier = Modifier.padding(start = dimens.spacingSm))
+                Spacer(modifier = Modifier.width(dimens.spacingSm))
 
                 Text(
                     text = title,

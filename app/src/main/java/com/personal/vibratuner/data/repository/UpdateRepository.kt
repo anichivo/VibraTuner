@@ -8,6 +8,7 @@ import com.personal.vibratuner.data.remote.LatestRelease
 import com.personal.vibratuner.data.remote.UpdateCheckInterval
 import com.personal.vibratuner.data.remote.UpdateChecker
 import com.personal.vibratuner.data.remote.UpdateVersion
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Единственная точка проверки обновлений и её состояния для UI (часть 1).
@@ -47,6 +49,7 @@ class UpdateRepository(
 ) {
 
     private val checkMutex = Mutex()
+    private val toggleMutex = Mutex()
 
     /**
      * Установленная версия читается ОДИН раз за процесс: установка нового APK
@@ -64,7 +67,7 @@ class UpdateRepository(
 
     val autoUpdateCheckEnabled: StateFlow<Boolean> = stored
         .map { it.enabled }
-        .stateIn(scope, SharingStarted.Eagerly, false)
+        .stateIn(scope, SharingStarted.Eagerly, true)
 
     val latestVersionName: StateFlow<String?> = stored
         .map { it.latestVersionName }
@@ -97,11 +100,19 @@ class UpdateRepository(
      */
     fun setAutoUpdateCheckEnabled(enabled: Boolean) {
         scope.launch {
-            preferences.setAutoUpdateCheckEnabled(enabled)
-            if (enabled) {
-                checkNow()
-            } else {
-                logger("Автопроверка обновлений выключена: сохранённые данные не удаляются")
+            try {
+                toggleMutex.withLock {
+                    preferences.setAutoUpdateCheckEnabled(enabled)
+                }
+                if (enabled) {
+                    checkNow()
+                } else {
+                    logger("Автопроверка обновлений выключена: сохранённые данные не удаляются")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger("Не удалось сохранить настройку автопроверки обновлений: ${e.message}")
             }
         }
     }
@@ -114,15 +125,21 @@ class UpdateRepository(
      */
     fun checkOnAppStartIfDue() {
         scope.launch {
-            val current = preferences.updateCheckSettingsFlow.first()
-            if (!current.enabled) {
-                logger("Автопроверка обновлений выключена — стартовая проверка пропущена")
-                return@launch
+            try {
+                val current = preferences.updateCheckSettingsFlow.first()
+                if (!current.enabled) {
+                    logger("Автопроверка обновлений выключена — стартовая проверка пропущена")
+                    return@launch
+                }
+                if (!UpdateCheckInterval.isDue(current.lastCheckTimeMs, System.currentTimeMillis())) {
+                    return@launch
+                }
+                checkNow()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger("Стартовая проверка обновлений не выполнена: ${e.message}")
             }
-            if (!UpdateCheckInterval.isDue(current.lastCheckTimeMs, System.currentTimeMillis())) {
-                return@launch
-            }
-            checkNow()
         }
     }
 
@@ -143,6 +160,10 @@ class UpdateRepository(
                 checkedAtMs = System.currentTimeMillis()
             )
             logger("Проверка обновлений: последний релиз ${release.versionName}")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger("Не удалось сохранить результат проверки обновлений: ${e.message}")
         } finally {
             checkMutex.unlock()
         }

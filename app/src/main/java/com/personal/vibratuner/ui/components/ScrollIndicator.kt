@@ -2,7 +2,7 @@ package com.personal.vibratuner.ui.components
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -20,7 +20,7 @@ import androidx.compose.ui.platform.LocalDensity
 import com.personal.vibratuner.theme.AppTheme
 
 /**
- * Тонкая полоса прокрутки справа от ленивой СЕТКИ: рисуется поверх содержимого
+ * Тонкая полоса прокрутки справа от ленивого списка: рисуется поверх содержимого
  * тем же `Modifier`, поэтому новых компонентов/библиотек и второго состояния не
  * появляется.
  *
@@ -33,14 +33,14 @@ import com.personal.vibratuner.theme.AppTheme
  * проверить JVM-тестом: бегунок считается по числу видимых элементов и
  * смещению первого из них.
  *
- * Применять к каждой прокручиваемой сетке окна выбора звука (`SoundPickerDialog`).
+ * Применять к прокручиваемому списку окна выбора звука (`SoundPickerDialog`).
  */
-fun Modifier.scrollIndicator(state: LazyGridState): Modifier = composed {
+fun Modifier.scrollIndicator(state: LazyListState): Modifier = composed {
     val dimens = AppTheme.dimens
     val thumbColor = MaterialTheme.colorScheme.onSurface
     val density = LocalDensity.current
 
-    // Прокрутка «прямо сейчас»: единственный источник — сам LazyGridState.
+    // Прокрутка «прямо сейчас»: единственный источник — сам LazyListState.
     var isScrolling by remember(state) { mutableStateOf(false) }
     LaunchedEffect(state) {
         snapshotFlow { state.isScrollInProgress }.collect { isScrolling = it }
@@ -61,7 +61,7 @@ fun Modifier.scrollIndicator(state: LazyGridState): Modifier = composed {
     val minOverflowPx = with(density) { dimens.scrollIndicatorMinOverflow.toPx() }
 
     drawWithContent {
-        // Сначала содержимое сетки, затем полоса поверх него.
+        // Сначала содержимое списка, затем полоса поверх него.
         drawContent()
 
         if (!state.canScrollBackward && !state.canScrollForward) return@drawWithContent
@@ -72,10 +72,10 @@ fun Modifier.scrollIndicator(state: LazyGridState): Modifier = composed {
             totalItems = layoutInfo.totalItemsCount,
             visibleItems = visible.size,
             firstVisibleIndex = firstVisible.index,
-            firstVisibleOffset = firstVisible.offset.y.toFloat(),
-            firstVisibleItemHeight = firstVisible.size.height,
+            firstVisibleOffset = firstVisible.offset.toFloat(),
+            firstVisibleItemHeight = firstVisible.size,
             viewportHeight = size.height,
-            contentEnd = visible.maxOf { it.offset.y + it.size.height }.toFloat(),
+            contentEnd = visible.maxOf { it.offset + it.size }.toFloat(),
             minLengthFraction = if (size.height > 0f) minLengthPx / size.height else 1f,
             minOverflowPx = minOverflowPx
         ) ?: return@drawWithContent

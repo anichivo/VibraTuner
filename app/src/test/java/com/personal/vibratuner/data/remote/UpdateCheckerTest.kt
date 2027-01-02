@@ -52,6 +52,9 @@ class UpdateCheckerTest {
         assertFalse(UpdateVersion.isNewer("1.0", "garbage"))
         assertFalse(UpdateVersion.isNewer("1.0", null))
         assertFalse(UpdateVersion.isNewer("1.0", ""))
+        assertFalse(UpdateVersion.isNewer("vV1.2.0", "1.0"))
+        assertFalse(UpdateVersion.isNewer("vv2.0.0", "1.0"))
+        assertFalse(UpdateVersion.isNewer("1.\u0662.0", "1.0"))
         // Сегмент, не влезающий в Long, тоже считается неразбираемым.
         assertFalse(UpdateVersion.isNewer("99999999999999999999.0", "1.0"))
     }

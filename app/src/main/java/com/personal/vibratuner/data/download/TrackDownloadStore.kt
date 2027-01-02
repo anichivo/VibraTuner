@@ -1,15 +1,23 @@
 package com.personal.vibratuner.data.download
 
 import java.io.File
+import java.io.OutputStream
 import java.security.MessageDigest
+
+/** До publish() частичная запись недоступна плееру. При отмене удаляется только она. */
+internal interface PendingDownload {
+    fun openOutput(): OutputStream?
+    fun publish(): Boolean
+    fun discard()
+}
 
 /**
  * Локальные копии сетевых треков «От автора».
  *
- * С части 2 этого раунда НОВЫЕ файлы скачиваются в общую папку
+ * Начиная с Android 10 новые файлы скачиваются в общую папку
  * `Download/VibraTuner/` через [MediaStoreDownloadStore]. Этот класс отвечает за:
  * - детерминированное имя файла по URL ([fileNameFor]) и MIME-тип ([mimeTypeFor]);
- * - СТАРЫЕ приватные файлы (`filesDir/downloads`), скачанные прошлой версией
+ * - приватные файлы (`filesDir/downloads`), скачанные на Android 9 или прошлой версией
  *   приложения: они остаются доступными для воспроизведения, пока не будут
  *   заменены публичной копией (сложная миграция не делается).
  *
@@ -30,6 +38,28 @@ class TrackDownloadStore(private val directory: File) : DownloadedFileLayer {
 
     /** Временный файл рядом с целевым: сначала пишем в него, затем переименовываем. */
     fun tempFileFor(target: File): File = File(target.parentFile, target.name + PART_SUFFIX)
+
+    internal fun insertPending(url: String): PendingDownload? {
+        val target = fileFor(url) ?: return null
+        if (!directory.isDirectory && !directory.mkdirs()) return null
+        val temp = tempFileFor(target)
+        return object : PendingDownload {
+            override fun openOutput() = temp.outputStream()
+            override fun publish(): Boolean {
+                if (temp.length() <= 0L) return false
+                if (temp.renameTo(target)) return true
+                return target.exists() && target.delete() && temp.renameTo(target)
+            }
+            override fun discard() {
+                temp.delete()
+            }
+        }
+    }
+
+    /** Все готовые приватные файлы в каталоге загрузок (исключая недописанные `.part`). */
+    fun listFiles(): List<File> = directory.listFiles()
+        ?.filter { it.isFile && !it.name.endsWith(PART_SUFFIX) && it.length() > 0L }
+        .orEmpty()
 
     /** Скачанный непустой файл для [url] или `null`, если его нет (играем из сети). */
     fun existingFile(url: String): File? {
@@ -81,23 +111,30 @@ class TrackDownloadStore(private val directory: File) : DownloadedFileLayer {
 
         private val HEX = "0123456789abcdef".toCharArray()
 
+        /** Проверка для списков и меню не требует вычисления имени файла. */
+        fun supportsUrl(url: String): Boolean = url.trimStart().startsWith(HTTPS_PREFIX, ignoreCase = true)
+
         /**
          * Детерминированное имя файла для https-URL или `null` для не-https URI
          * (content://, file://): локальные файлы библиотеки не скачиваются.
          */
         fun fileNameFor(url: String): String? {
             val trimmed = url.trim()
-            if (!trimmed.startsWith(HTTPS_PREFIX, ignoreCase = true)) return null
+            if (!supportsUrl(trimmed)) return null
+            val digest = sha256Hex(trimmed)
+            return "$digest.${extensionFor(trimmed)}"
+        }
+
+        internal fun sha256Hex(value: String): String {
             val digest = MessageDigest.getInstance("SHA-256")
-                .digest(trimmed.toByteArray(Charsets.UTF_8))
-            val hash = buildString(digest.size * 2) {
+                .digest(value.toByteArray(Charsets.UTF_8))
+            return buildString(digest.size * 2) {
                 for (byte in digest) {
-                    val value = byte.toInt() and 0xFF
-                    append(HEX[value ushr 4])
-                    append(HEX[value and 0x0F])
+                    val b = byte.toInt() and 0xFF
+                    append(HEX[b ushr 4])
+                    append(HEX[b and 0x0F])
                 }
             }
-            return "$hash.${extensionFor(trimmed)}"
         }
 
         private fun extensionFor(url: String): String {
@@ -148,8 +185,8 @@ class TrackDownloadStore(private val directory: File) : DownloadedFileLayer {
                 else -> return false
             }
             val suffixEnd = candidate.length - extension.length - 2
-            if (suffixEnd <= prefix.length) return false
-            return candidate.substring(prefix.length, suffixEnd).all { it.isDigit() }
+            if (suffixEnd <= prefix.length || candidate[suffixEnd] != ')') return false
+            return candidate.substring(prefix.length, suffixEnd).all { it in '0'..'9' }
         }
     }
 }

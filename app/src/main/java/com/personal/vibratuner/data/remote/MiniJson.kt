@@ -77,7 +77,7 @@ object MiniJson {
                     expectLiteral("null")
                     JsonValue.Null
                 }
-                else -> if (c == '-' || c.isDigit()) parseNumber() else fail("неожиданный символ '$c'")
+                else -> if (c == '-' || c.isAsciiDigit()) parseNumber() else fail("неожиданный символ '$c'")
             }
         }
 
@@ -167,7 +167,7 @@ object MiniJson {
         private fun parseUnicodeEscape(): Char {
             if (pos + 4 > text.length) fail("недостаточно символов в \\u")
             val hex = text.substring(pos, pos + 4)
-            val isHex = hex.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }
+            val isHex = hex.all { it.isAsciiDigit() || it.lowercaseChar() in 'a'..'f' }
             if (!isHex) fail("некорректный \\u$hex")
             pos += 4
             return hex.toInt(16).toChar()
@@ -179,8 +179,8 @@ object MiniJson {
             if (atEnd()) fail("некорректное число")
             if (text[pos] == '0') {
                 pos++
-            } else if (text[pos].isDigit()) {
-                while (!atEnd() && text[pos].isDigit()) pos++
+            } else if (text[pos].isAsciiDigit()) {
+                while (!atEnd() && text[pos].isAsciiDigit()) pos++
             } else {
                 fail("некорректное число")
             }
@@ -198,9 +198,11 @@ object MiniJson {
         }
 
         private fun requireDigits() {
-            if (atEnd() || !text[pos].isDigit()) fail("некорректное число")
-            while (!atEnd() && text[pos].isDigit()) pos++
+            if (atEnd() || !text[pos].isAsciiDigit()) fail("некорректное число")
+            while (!atEnd() && text[pos].isAsciiDigit()) pos++
         }
+
+        private fun Char.isAsciiDigit(): Boolean = this in '0'..'9'
 
         private fun expectLiteral(literal: String) {
             if (!text.startsWith(literal, pos)) fail("ожидалось $literal")

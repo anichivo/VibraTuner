@@ -47,6 +47,36 @@ class PlaybackModeAndHistoryTest {
     // ---------------------------------------------------------------- режим
 
     @Test
+    fun nextFromPausePublishesPlayingStateOnActualStart() {
+        playStarted(track(1))
+        coordinator.processEvent(CoordinatorEvent.UserPause)
+        coordinator.processEvent(CoordinatorEvent.UserNext)
+        coordinator.onMusicTrackStarted(track(2))
+        assertEquals(CoordinatorState.MusicPlaying(track(2), isPaused = false), coordinator.state)
+        assertTrue(coordinator.appIsAudible.value)
+        assertTrue(coordinator.notificationState.value?.isPlaying == true)
+    }
+
+    @Test
+    fun singleTrackWrapImmediatelyRestoresNotification() {
+        playStarted(track(1))
+        coordinator.processEvent(CoordinatorEvent.TrackEnded)
+        coordinator.onMusicTrackStarted(track(1))
+        assertEquals(CurrentSoundKind.MUSIC, coordinator.currentSound.value?.kind)
+        assertTrue(coordinator.notificationState.value?.isPlaying == true)
+    }
+
+    @Test
+    fun lateTrackErrorAfterPauseDoesNotStartAnotherTrack() {
+        playStarted(track(1))
+        coordinator.processEvent(CoordinatorEvent.UserPause)
+        val actions = coordinator.processEvent(CoordinatorEvent.TrackError(track(1), null))
+        assertTrue(CoordinatorAction.PlayNextTrack !in actions)
+        assertTrue(CoordinatorAction.StopMusicPlayback in actions)
+        assertEquals(CoordinatorState.Idle, coordinator.state)
+    }
+
+    @Test
     fun playbackMode_startsOff_andCyclesThroughThreeStates() {
         assertEquals(PlaybackMode.OFF, coordinator.playbackMode.value)
 

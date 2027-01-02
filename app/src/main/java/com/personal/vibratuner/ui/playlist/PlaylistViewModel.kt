@@ -1,47 +1,61 @@
 package com.personal.vibratuner.ui.playlist
 
+import android.app.Application
 import android.util.Log
-import androidx.lifecycle.ViewModel
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.personal.vibratuner.VibraTunerApplication
-import com.personal.vibratuner.data.download.DownloadableTrack
+import com.personal.vibratuner.audio.coordinator.PlaybackOrigin
 import com.personal.vibratuner.data.download.PlaylistDownloadKeys
 import com.personal.vibratuner.data.download.PlaylistDownloadState
 import com.personal.vibratuner.data.local.db.PlaylistEntity
 import com.personal.vibratuner.data.local.db.PlaylistTrackInput
 import com.personal.vibratuner.data.local.db.TrackEntity
+import com.personal.vibratuner.data.local.db.TrackSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Состояние экрана одного плейлиста (этап 2).
  *
- * Читает через [com.personal.vibratuner.data.repository.PlaylistRepository] и Room,
- * но отдаёт наружу только [PlaylistScreenState]; воспроизведение запускается
- * ЕДИНСТВЕННЫМ существующим путём — метод [SoundPlaybackService.playQueue],
- * который использует тот же координатор и тот же плеер, что и обычная музыка.
+ * Единый ViewModel на Activity: открываемый плейлист задаётся через [openPlaylist]
+ * и сбрасывается в [closePlaylist], поэтому закрытые экраны не удерживают лишние
+ * `ServiceConnection` и подписки Room. Воспроизведение запускается ЕДИНСТВЕННЫМ
+ * существующим путём — [SoundPlaybackService.playQueue].
  */
-class PlaylistViewModel(
-    private val app: VibraTunerApplication,
-    private val playlistId: Long
-) : ViewModel() {
+@OptIn(ExperimentalCoroutinesApi::class)
+class PlaylistViewModel(application: Application) : AndroidViewModel(application) {
 
+    private val app = application as VibraTunerApplication
     private val playlists = app.playlistRepository
     private val trackDao = app.database.trackDao()
 
+    private val selectedPlaylistId = MutableStateFlow<Long?>(null)
+    @Volatile
+    private var currentCatalogId: String? = null
+
     /** Библиотека для длительности и метаданных; порядок очереди задаёт сам плейлист. */
-    private var libraryTracks: List<TrackEntity> = emptyList()
+    private var libraryByUri: Map<String, TrackEntity> = emptyMap()
 
     /**
      * Длительности треков каталога из кеша манифеста (URL -> мс). Нужны, чтобы
@@ -67,66 +81,139 @@ class PlaylistViewModel(
         combine(catalogDurations, localDurations) { catalog, local -> catalog + local }
 
     /**
-     * Состояние экрана. Подписка живёт, пока экран видим
-     * (`WhileSubscribed`): после закрытия экрана запросы к БД прекращаются.
+     * Кеш последнего загруженного состояния по id плейлиста: при повторном
+     * открытии или повороте экран сразу получает данные без пустого кадра.
      */
-    val state: StateFlow<PlaylistScreenState> = combine(
-        playlists.playlistsWithCounts(),
-        playlists.tracksOf(playlistId),
-        playlists.favoriteUris(),
-        trackDao.getAllTracksFlow(),
-        knownDurations
-    ) { summaries, tracks, favoriteUris, library, durationsByUri ->
-        libraryTracks = library
-        val libraryByUri = library.associateBy { it.uri }
-        val summary = summaries.firstOrNull { it.id == playlistId }
-        PlaylistScreenState(
-            title = summary?.name?.takeIf { it.isNotBlank() },
-            isSystem = summary?.isSystem == true ||
-                playlistId == PlaylistEntity.FAVORITES_PLAYLIST_ID,
-            readOnly = false,
-            isLoading = false,
-            isMissing = summary == null,
-            tracks = tracks.map { track ->
-                PlaylistTrackUi(
-                    trackUri = track.trackUri,
-                    title = track.title,
-                    artist = track.artist,
-                    isFavorite = track.trackUri in favoriteUris,
-                    // Длительность у локального плейлиста: сначала библиотека по
-                    // тому же URI (импортированный трек), затем известные
-                    // метаданные https-трека (манифест каталога, а для уже
-                    // скачанного — длительность самого файла). 0 — неизвестна.
-                    durationMs = libraryByUri[track.trackUri]?.durationMs
-                        ?.takeIf { it > 0L }
-                        ?: durationsByUri[track.trackUri]
-                        ?: 0L
-                )
-            }
-        )
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000L),
-        initialValue = PlaylistScreenState()
-    )
+    private val cachedStates = ConcurrentHashMap<Long, PlaylistScreenState>()
+    private val _state = MutableStateFlow(PlaylistScreenState())
+    val state: StateFlow<PlaylistScreenState> = _state.asStateFlow()
+    private var liveStateJob: Job? = null
+    private var loadedGeneration = MutableStateFlow(0L)
 
     /** Очередь плейлиста — через существующий сервис (второго пути нет). */
     private val queuePlayer = PlaylistQueuePlayer(app, TAG)
 
     /**
-     * Состояние РУЧНОЙ загрузки этого плейлиста: ключ задания — `playlists.id`,
-     * тот же, что у индикатора в сетке «Моей коллекции». `null` — загрузка
-     * не запускалась (или отменена/завершена и состояние снято).
+     * Состояние РУЧНОЙ загрузки этого плейлиста: проверяет и ключ библиотеки, и
+     * ключ каталога (если загрузку начали на экране «От автора» до добавления копии).
      */
-    val downloadState: StateFlow<PlaylistDownloadState?> =
+    val downloadState: StateFlow<PlaylistDownloadState?> = combine(
+        selectedPlaylistId,
+        playlists.playlistsWithCounts(),
         app.trackDownloads.states
-            .map { it[PlaylistDownloadKeys.libraryPlaylist(playlistId)] }
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
+    ) { playlistId, summaries, states ->
+        if (playlistId == null) return@combine null
+        val libraryState = states[PlaylistDownloadKeys.libraryPlaylist(playlistId)]
+        val catalogId = summaries.firstOrNull { it.id == playlistId }?.catalogId
+        val catalogState = catalogId?.let { states[PlaylistDownloadKeys.catalogPlaylist(it)] }
+        when {
+            libraryState?.isRunning == true -> libraryState
+            catalogState?.isRunning == true -> catalogState
+            else -> libraryState ?: catalogState
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
 
     init {
         queuePlayer.bind()
-        loadCatalogDurations()
         resolveDownloadedDurations()
+    }
+
+    /**
+     * Подготавливает данные плейлиста ДО смены экрана: дожидается первого
+     * свежего снимка из SQLite и прогревает кеш скачанных файлов (в пределах
+     * короткого таймаута), чтобы первый кадр экрана был сразу полным без моргания.
+     */
+    suspend fun preparePlaylist(playlistId: Long) {
+        val generationBefore = loadedGeneration.value
+        openPlaylist(playlistId)
+        withTimeoutOrNull(PREPARE_TIMEOUT_MS) {
+            loadedGeneration.first { it > generationBefore && _state.value.playlistId == playlistId }
+            val downloadable = _state.value.tracks
+                .map { it.trackUri }
+                .filter(PlaylistDownloadKeys::isDownloadable)
+            if (downloadable.isNotEmpty()) {
+                app.trackDownloads.downloadedUris(downloadable)
+            }
+        }
+    }
+
+    /** Открыть экран плейлиста: переключает подписки на [playlistId]. */
+    fun openPlaylist(playlistId: Long) {
+        val alreadyObserving = selectedPlaylistId.value == playlistId && liveStateJob?.isActive == true
+        if (!alreadyObserving) {
+            selectedPlaylistId.value = playlistId
+            val cached = cachedStates[playlistId]
+            _state.value = cached ?: PlaylistScreenState(playlistId = playlistId, isLoading = true)
+            liveStateJob?.cancel()
+            liveStateJob = viewModelScope.launch {
+                combine(
+                    playlists.playlistsWithCounts(),
+                    playlists.observePlaylistTracks(playlistId),
+                    playlists.favoriteUris(),
+                    trackDao.getAllTracksFlow()
+                        .map { rows -> rows.associateBy { it.uri } }
+                        .flowOn(Dispatchers.Default),
+                    knownDurations
+                ) { summaries, tracks, favoriteUris, library, durationsByUri ->
+                    libraryByUri = library
+                    val summary = summaries.firstOrNull { it.id == playlistId }
+                    currentCatalogId = summary?.catalogId
+                    PlaylistScreenState(
+                        playlistId = playlistId,
+                        title = summary?.name?.takeIf { it.isNotBlank() },
+                        isSystem = summary?.isSystem == true ||
+                            playlistId == PlaylistEntity.FAVORITES_PLAYLIST_ID,
+                        readOnly = false,
+                        isLoading = false,
+                        isMissing = summary == null,
+                        tracks = tracks.map { track ->
+                            val libraryTrack = libraryByUri[track.trackUri]
+                            PlaylistTrackUi(
+                                trackUri = track.trackUri,
+                                title = track.title,
+                                artist = track.artist,
+                                isFavorite = track.trackUri in favoriteUris,
+                                // Длительность у локального плейлиста: сначала библиотека по
+                                // тому же URI (импортированный трек), затем известные
+                                // метаданные https-трека (манифест каталога, а для уже
+                                // скачанного — длительность самого файла). 0 — неизвестна.
+                                durationMs = libraryTrack?.durationMs
+                                    ?.takeIf { it > 0L }
+                                    ?: durationsByUri[track.trackUri]
+                                    ?: 0L,
+                                createdAtMs = if (libraryTrack?.source == TrackSource.GENERATED.value) {
+                                    libraryTrack.dateAdded
+                                } else {
+                                    0L
+                                }
+                            )
+                        }
+                    )
+                }.collect { next ->
+                    if (!next.isMissing) {
+                        cachedStates[playlistId] = next
+                    } else {
+                        cachedStates.remove(playlistId)
+                    }
+                    _state.value = next
+                    loadedGeneration.update { it + 1L }
+                }
+            }
+        }
+        if (catalogDurations.value.isEmpty()) {
+            loadCatalogDurations()
+        }
+    }
+
+    /** Закрыть экран плейлиста: останавливает подписки на треки. */
+    fun closePlaylist(playlistId: Long) {
+        if (selectedPlaylistId.value == playlistId) {
+            liveStateJob?.cancel()
+            liveStateJob = null
+            selectedPlaylistId.value = null
+            currentCatalogId = null
+            libraryByUri = emptyMap()
+        }
     }
 
     /**
@@ -135,7 +222,7 @@ class PlaylistViewModel(
      * ошибка даёт пустую карту: строки без длительности просто не покажут её.
      */
     private fun loadCatalogDurations() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.Default) {
             try {
                 val cached = app.authorManifest.loadCached().orEmpty()
                 catalogDurations.value = cached
@@ -161,12 +248,18 @@ class PlaylistViewModel(
      * Файла нет/ошибка — значение просто не добавляется, повторов нет.
      */
     private fun resolveDownloadedDurations() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.Default) {
             try {
-                combine(
-                    playlists.tracksOf(playlistId),
-                    app.trackDownloads.fileGeneration
-                ) { tracks, _ -> tracks }.collect { tracks ->
+                selectedPlaylistId.flatMapLatest { playlistId ->
+                    if (playlistId == null) {
+                        emptyFlow()
+                    } else {
+                        combine(
+                            playlists.observePlaylistTracks(playlistId),
+                            app.trackDownloads.fileGeneration
+                        ) { tracks, _ -> tracks }
+                    }
+                }.collect { tracks ->
                     val missing = tracks
                         .map { it.trackUri }
                         .filter { PlaylistDownloadKeys.isDownloadable(it) }
@@ -190,6 +283,7 @@ class PlaylistViewModel(
      * поэтому закрытие экрана её не прерывает.
      */
     fun downloadPlaylist() {
+        val playlistId = selectedPlaylistId.value ?: return
         val uris = state.value.tracks.map { it.trackUri }
         if (uris.isEmpty()) {
             Log.i(TAG, "Плейлист id=$playlistId пуст: скачивать нечего")
@@ -218,14 +312,14 @@ class PlaylistViewModel(
      * отменяется вместе с ViewModel — иначе прогресс мог бы «зависнуть».
      */
     fun cancelDownload() {
+        val playlistId = selectedPlaylistId.value ?: return
+        val catalogId = currentCatalogId
         viewModelScope.launch {
             // Отмена не должна отменяться вместе с ViewModel: иначе задание
             // могло бы продолжить запись, а прогресс остался бы в UI.
             withContext(NonCancellable) {
                 try {
-                    app.trackDownloads.cancelPlaylist(
-                        PlaylistDownloadKeys.libraryPlaylist(playlistId)
-                    )
+                    cancelDownloadKeys(playlistId, catalogId)
                     Log.i(TAG, "Скачивание плейлиста id=$playlistId отменено")
                 } catch (e: CancellationException) {
                     throw e
@@ -236,6 +330,14 @@ class PlaylistViewModel(
                     )
                 }
             }
+        }
+    }
+
+    private suspend fun cancelDownloadKeys(playlistId: Long, knownCatalogId: String?) {
+        app.trackDownloads.cancelPlaylist(PlaylistDownloadKeys.libraryPlaylist(playlistId))
+        val catalogId = knownCatalogId ?: playlists.getPlaylistOnce(playlistId)?.catalogId
+        if (catalogId != null) {
+            app.trackDownloads.cancelPlaylist(PlaylistDownloadKeys.catalogPlaylist(catalogId))
         }
     }
 
@@ -252,18 +354,7 @@ class PlaylistViewModel(
      * После успеха менеджер сохраняет самостоятельную строку библиотеки.
      */
     fun downloadTrack(track: PlaylistTrackUi) {
-        if (!PlaylistDownloadKeys.isDownloadable(track.trackUri)) {
-            Log.i(TAG, "Трек не скачивается (не https): ${track.trackUri}")
-            return
-        }
-        app.trackDownloads.downloadTrack(
-            DownloadableTrack(
-                url = track.trackUri,
-                title = track.title,
-                artist = track.artist?.takeIf { it.isNotBlank() },
-                durationMs = track.durationMs
-            )
-        )
+        app.trackDownloads.downloadTrack(track.toDownloadableTrack())
     }
 
     /**
@@ -274,16 +365,8 @@ class PlaylistViewModel(
      * второго пути воспроизведения нет.
      */
     fun deleteDownloadedTrack(track: PlaylistTrackUi) {
-        if (!PlaylistDownloadKeys.isDownloadable(track.trackUri)) return
         viewModelScope.launch {
-            try {
-                app.trackDownloads.deleteDownloadedTracks(listOf(track.trackUri))
-                Log.i(TAG, "Скачанный файл трека «${track.title}» удалён из памяти")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Не удалось удалить файл трека «${track.title}»: ${e.message}")
-            }
+            app.trackDownloads.deleteDownloadedTrack(track.trackUri, track.title)
         }
     }
 
@@ -294,15 +377,16 @@ class PlaylistViewModel(
      * возвращается в «Скачать» после обновления `fileGeneration` менеджера.
      */
     fun deleteDownloadedPlaylist() {
+        val playlistId = selectedPlaylistId.value ?: return
+        val catalogId = currentCatalogId
         val uris = state.value.tracks.map { it.trackUri }
         if (!PlaylistDownloadKeys.hasDownloadableTracks(uris)) return
         viewModelScope.launch {
             withContext(NonCancellable) {
                 try {
-                    // Незавершённая загрузка не должна вернуть удалённый файл.
-                    app.trackDownloads.cancelPlaylist(
-                        PlaylistDownloadKeys.libraryPlaylist(playlistId)
-                    )
+                    // Незавершённая загрузка не должна вернуть удалённый файл
+                    // (у копии каталога отменяем оба ключа: библиотеки и каталога).
+                    cancelDownloadKeys(playlistId, catalogId)
                     app.trackDownloads.deleteDownloadedTracks(uris)
                     Log.i(
                         TAG,
@@ -327,6 +411,7 @@ class PlaylistViewModel(
      * повторяет репозиторий; системный плейлист он не даст переименовать.
      */
     fun renamePlaylist(name: String) {
+        val playlistId = selectedPlaylistId.value ?: return
         viewModelScope.launch(Dispatchers.IO) {
             if (!playlists.renamePlaylist(playlistId, name)) {
                 Log.w(TAG, "Плейлист id=$playlistId не переименован")
@@ -354,6 +439,7 @@ class PlaylistViewModel(
      * снимок, поэтому паузы/зависания не возникает; случай пишется в лог.
      */
     fun onRemoveTrack(track: PlaylistTrackUi, activeTrackUri: String? = null) {
+        val playlistId = selectedPlaylistId.value ?: return
         if (activeTrackUri != null && activeTrackUri == track.trackUri) {
             Log.i(
                 TAG,
@@ -374,7 +460,6 @@ class PlaylistViewModel(
      * (файл мог остаться доступным); недоступный файл пропустит сам сервис с логом.
      */
     private fun buildPlayableQueue(): List<TrackEntity> {
-        val libraryByUri = libraryTracks.associateBy { it.uri }
         return state.value.tracks.mapIndexed { index, track ->
             libraryByUri[track.trackUri] ?: TrackEntity(
                 // Отрицательные id — синтетические строки плейлиста, в БД их нет;
@@ -391,6 +476,7 @@ class PlaylistViewModel(
     }
 
     private fun startPlayback(startUri: String) {
+        val playlistId = selectedPlaylistId.value ?: return
         val queue = buildPlayableQueue()
         if (queue.isEmpty()) {
             Log.i(TAG, "Плейлист id=$playlistId пуст: воспроизведение не запущено")
@@ -401,7 +487,7 @@ class PlaylistViewModel(
             TAG,
             "Запуск плейлиста id=$playlistId: треков ${queue.size}, индекс старта $startIndex"
         )
-        queuePlayer.playQueue(queue, startIndex)
+        queuePlayer.playQueue(queue, startIndex, PlaybackOrigin.LocalPlaylist(playlistId))
     }
 
     override fun onCleared() {
@@ -411,5 +497,6 @@ class PlaylistViewModel(
 
     private companion object {
         const val TAG = "PlaylistViewModel"
+        const val PREPARE_TIMEOUT_MS = 150L
     }
 }

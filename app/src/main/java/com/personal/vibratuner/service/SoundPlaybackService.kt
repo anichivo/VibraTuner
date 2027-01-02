@@ -13,6 +13,7 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.net.toUri
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -27,11 +28,17 @@ import com.personal.vibratuner.MainActivity
 import com.personal.vibratuner.R
 import com.personal.vibratuner.VibraTunerApplication
 import com.personal.vibratuner.audio.PlaybackTiming
+import com.personal.vibratuner.audio.SleepTimer
 import com.personal.vibratuner.audio.VolumeCalculator
 import com.personal.vibratuner.audio.eq.AndroidAudioEffectsFactory
+import com.personal.vibratuner.audio.eq.EchoAudioProcessor
+import com.personal.vibratuner.audio.eq.EchoRenderersFactory
 import com.personal.vibratuner.audio.eq.EqualizerEngine
 import com.personal.vibratuner.audio.eq.EqualizerSettings
 import com.personal.vibratuner.audio.eq.ExoPlayerEqualizerPlayer
+import com.personal.vibratuner.audio.generator.GeneratorMediaSource
+import com.personal.vibratuner.audio.generator.LIVE_GENERATOR_URI
+import com.personal.vibratuner.data.local.generated.GeneratedTrack
 import com.personal.vibratuner.audio.volume.AndroidVolumeBackend
 import com.personal.vibratuner.audio.volume.AudioUsageStreams
 import com.personal.vibratuner.audio.volume.DataStoreVolumeBackupStore
@@ -49,19 +56,22 @@ import com.personal.vibratuner.audio.coordinator.CurrentSoundKind
 import com.personal.vibratuner.audio.coordinator.PlaybackCoordinator
 import com.personal.vibratuner.audio.coordinator.PlaybackMode
 import com.personal.vibratuner.audio.coordinator.PlaybackNotificationState
+import com.personal.vibratuner.audio.coordinator.PlaybackOrigin
 import com.personal.vibratuner.audio.coordinator.TrackQueueSelector
 import com.personal.vibratuner.audio.microsound.BuiltinMicrosoundCatalog
 import com.personal.vibratuner.audio.microsound.PinnedMicrosoundCalculator
+import com.personal.vibratuner.core.i18n.AppLocale
 import com.personal.vibratuner.core.network.ConnectionErrorClassifier
 import com.personal.vibratuner.core.platform.PlatformCompat
 import com.personal.vibratuner.data.local.alarm.AlarmPlaybackSelection
+import com.personal.vibratuner.ui.schedule.AlarmDuration
 import com.personal.vibratuner.data.local.alarm.AlarmPlaylistQueue
 import com.personal.vibratuner.data.remote.CatalogAlarmPlaylist
 import com.personal.vibratuner.data.local.alarm.AlarmScheduler
 import com.personal.vibratuner.data.local.db.AlarmEntity
 import com.personal.vibratuner.data.local.db.AlarmSoundSource
-import com.personal.vibratuner.data.local.db.PlaylistTrackEntity
 import com.personal.vibratuner.data.local.db.TrackEntity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -75,6 +85,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -85,7 +96,9 @@ data class PlaybackServiceState(
     // isPlaying value which becomes false while buffering after a seek.
     val isPlaying: Boolean = false,
     val currentTrack: TrackEntity? = null,
-    val shuffleEnabled: Boolean = false
+    val alarmMusicActive: Boolean = false,
+    val sleepTimer: SleepTimer? = null,
+    val playbackOrigin: PlaybackOrigin = PlaybackOrigin.Library
 )
 
 /**
@@ -100,9 +113,10 @@ data class PlaybackPosition(
 class SoundPlaybackService : Service() {
 
     private val binder = LocalBinder()
-    private val serviceScope = CoroutineScope(Dispatchers.Main + Job())
+    private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
 
     private var exoPlayer: ExoPlayer? = null
+    private val trackEcho = EchoAudioProcessor()
     private var microsoundPlayer: ExoPlayer? = null
     private var equalizerEngine: EqualizerEngine? = null
 
@@ -113,6 +127,7 @@ class SoundPlaybackService : Service() {
      * serviceScope, чтобы финальное восстановление пережило onDestroy.
      */
     private var systemVolumeController: SystemVolumeController? = null
+    private var systemVolumeControllerScope: CoroutineScope? = null
 
     /**
      * USAGE, с которыми РЕАЛЬНО созданы оба плеера сервиса. Из них выводится
@@ -125,20 +140,18 @@ class SoundPlaybackService : Service() {
     private var isPlayingMicrosoundOutsideSession: Boolean = false
 
     /**
-     * Восстановленный трек подготовлен в паузе и ещё ни разу не запускался.
-     * Если он не открывается, сессия очищается без автоперехода к следующему
-     * треку: после перезапуска приложения музыка не должна зазвучать сама.
-     */
-    private var restoredPausedTrackPendingPlay: Boolean = false
-
-    /**
      * Будильник, пришедший на T, пока ещё идёт микрозвук или последовательность
      * «Включение колонки». Для обычного микрозвука ожидание ограничено T + 30 с;
      * для «Включения колонки» полный звук и 10-секундная пауза не обрезаются.
      */
     private var pendingAlarmStart: PendingAlarmStart? = null
     private var pinnedAlarmWaitJob: Job? = null
-    private var isAlarmStarting: Boolean = false
+    private val startLoader = PlaybackStartLoader(serviceScope) { error ->
+        Log.e(TAG, "Не удалось подготовить источник воспроизведения", error)
+        stopIfIdle()
+    }
+    private var restoreSessionJob: Job? = null
+    private var clearSessionJob: Job? = null
 
     /**
      * Идёт последовательность «Включение колонки»: звук уже играет или ещё длится
@@ -157,7 +170,8 @@ class SoundPlaybackService : Service() {
         val shuffle: Boolean,
         val gain: Float,
         /** Плейлист каталога «От автора», не добавленный в библиотеку (v11). */
-        val catalogPlaylistId: String? = null
+        val catalogPlaylistId: String? = null,
+        val waitDeadlineMs: Long = SystemClock.elapsedRealtime() + ALARM_WAIT_GRACE_MS
     )
 
     private val coordinator = PlaybackCoordinator()
@@ -182,6 +196,7 @@ class SoundPlaybackService : Service() {
     private var queueTracks: List<TrackEntity> = emptyList()
     private var queueOrder: List<Int> = emptyList()
     private var queueIndex: Int = 0
+    private var currentOrigin: PlaybackOrigin = PlaybackOrigin.Library
 
     /**
      * Активная очередь собрана будильником (этап 3): её порядок задан при
@@ -206,14 +221,20 @@ class SoundPlaybackService : Service() {
      * единственной подпиской на `EqualizerRepository.settings`; второго
      * источника настроек в сервисе нет.
      */
-    private var equalizerSettings: EqualizerSettings = EqualizerSettings.DEFAULT
+    // Пока DataStore не ответил, не менять Android даже на коротком звуке.
+    private var equalizerSettings = EqualizerSettings.DEFAULT.copy(scheduledFromMax = false)
+    private var equalizerSettingsLoaded: Boolean = false
+    private var pendingMicrosoundStarts: Int = 0
 
     private var volumeRampDurationSec: Int = 10
     private var isVolumeRampActive: Boolean = false
 
     private var choppyTickerJob: Job? = null
+    private var sessionAutoSaveJob: Job? = null
     private var volumeRampJob: Job? = null
     private var alarmDurationJob: Job? = null
+    private val bluetooth by lazy { VibraTunerApplication.instance.bluetoothAudio }
+    private val awaitingBluetooth = ArrayDeque<Intent>()
 
     private val _serviceState = MutableStateFlow(PlaybackServiceState())
     val serviceState: StateFlow<PlaybackServiceState> = _serviceState.asStateFlow()
@@ -275,17 +296,30 @@ class SoundPlaybackService : Service() {
         instance = this
         initEqualizerEngine()
         initExoPlayer()
-        initMicrosoundPlayer()
-        // Часть 3: контроллер создаётся после плееров — потоки системной
-        // громкости выводятся из их фактических AudioAttributes.
+        // Часть 3: контроллер создаётся после базового плеера — потоки системной
+        // громкости выводятся из единых AudioAttributes (C.USAGE_MEDIA).
+        // microsoundPlayer создаётся лениво при первом воспроизведении микрозвука.
         initSystemVolumeController()
         observePreferencesAndDatabase()
+        observeBluetooth()
         observePlaybackNotification()
-        startChoppyTicker()
-        // Part 2: восстановление последней сессии в ПАУЗЕ (без play() и без фокуса)
-        // и периодическое сохранение позиции, пока музыка играет.
+        // Part 2: восстановление последней сессии в ПАУЗЕ (без play() и без фокуса).
+        // Фоновые тикеры (1 с и 5 с) запускаются только при реальной активности.
         restoreSavedSession()
-        startSessionAutoSave()
+    }
+
+    override fun onTimeout(startId: Int) {
+        Log.w(TAG, "Системный таймаут Foreground Service (startId=$startId)")
+        stop()
+        clearPlaybackNotification()
+        stopSelf(startId)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Системный таймаут Foreground Service (startId=$startId, fgsType=$fgsType)")
+        stop()
+        clearPlaybackNotification()
+        stopSelf(startId)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -294,20 +328,110 @@ class SoundPlaybackService : Service() {
         // startForeground сразу, поэтому на этот случай есть короткая заглушка.
         startForegroundForCommandStart()
 
+        if (intent != null && intent.isScheduledSound() && bluetooth.connection.value == null) {
+            awaitingBluetooth.addLast(intent)
+            return START_NOT_STICKY
+        }
+        handleCommand(intent)
+        return START_NOT_STICKY
+    }
+
+    private fun Intent.isScheduledSound() =
+        action == ACTION_ALARM_START || action == ACTION_PLAY_MICROSOUND
+
+    private fun observeBluetooth() {
+        serviceScope.launch {
+            bluetooth.connection.collect { connection ->
+                if (connection == null || isDestroying) return@collect
+                if (!connection.allowed) {
+                    val reported = stopDisconnectedSchedule()
+                    if (awaitingBluetooth.isNotEmpty()) {
+                        awaitingBluetooth.clear()
+                        if (!reported) reportBlockedSchedule()
+                        syncPlaybackNotification()
+                        stopIfIdle()
+                    }
+                    return@collect
+                }
+                while (awaitingBluetooth.isNotEmpty()) handleCommand(awaitingBluetooth.removeFirst())
+            }
+        }
+    }
+
+    private fun reportBlockedSchedule() {
+        val name = bluetooth.connection.value?.settings?.deviceName.orEmpty()
+        Log.i(TAG, "Воспроизведение по расписанию недоступно: нет подключения Bluetooth")
+        val app = VibraTunerApplication.instance
+        app.appScope.launch {
+            try {
+                app.preferencesDataStore.setMissedBluetooth(name)
+            } catch (e: java.io.IOException) {
+                Log.w(TAG, "Не удалось сохранить причину пропуска", e)
+            }
+        }
+    }
+
+    private fun stopDisconnectedSchedule(): Boolean {
+        val activeAlarm = coordinator.alarmMusicActive &&
+            (coordinator.state as? CoordinatorState.MusicPlaying)?.isPaused != true
+        if (!activeAlarm && coordinator.state !is CoordinatorState.MicroSoundActive &&
+            pendingAlarmStart == null
+        ) return false
+        reportBlockedSchedule()
+        pendingAlarmStart = null
+        pinnedAlarmWaitJob?.cancel()
+        speakerOnPauseJob?.cancel()
+        speakerOnPauseJob = null
+        if (activeAlarm) {
+            stop()
+        } else {
+            val actions = coordinator.cancelScheduledMicrosounds()
+            if (!coordinator.appIsAudible.value) updateSystemVolume()
+            actions.forEach(::executeAction)
+            updateSystemVolume()
+            refreshAlarmSequenceState()
+        }
+        stopIfIdle()
+        return true
+    }
+
+    private fun canStartScheduledSound(): Boolean {
+        if (bluetooth.allowsStart()) return true
+        reportBlockedSchedule()
+        return false
+    }
+
+    private fun handleCommand(intent: Intent?) {
+        if (intent?.isScheduledSound() == true && !canStartScheduledSound()) {
+            syncPlaybackNotification()
+            stopIfIdle()
+            return
+        }
         when (intent?.action) {
             ACTION_PLAY -> handlePlayCommand(intent.getLongExtra(EXTRA_TRACK_ID, -1L))
+            ACTION_PLAY_GENERATOR -> playTrack(
+                TrackEntity(
+                    uri = LIVE_GENERATOR_URI,
+                    title = AppLocale.localizedContext(this).getString(R.string.music_tab_generator)
+                )
+            )
             ACTION_ALARM_START -> handleAlarmStartCommand(
-                durationMinutes = intent.getIntExtra(EXTRA_ALARM_DURATION_MINUTES, 2),
-                trackId = intent.getLongExtra(EXTRA_ALARM_TRACK_ID, -1L).takeIf { it > 0L },
-                sourceType = intent.getStringExtra(EXTRA_ALARM_SOURCE_TYPE)
-                    ?: AlarmSoundSource.TRACK.value,
-                playlistId = intent.getLongExtra(EXTRA_ALARM_PLAYLIST_ID, -1L)
-                    .takeIf { it > 0L },
-                shuffle = intent.getBooleanExtra(EXTRA_ALARM_SHUFFLE, false),
-                gain = intent.getFloatExtra(EXTRA_ALARM_GAIN, AlarmEntity.DEFAULT_GAIN),
-                // Плейлист каталога «От автора» без копии в библиотеке (v11).
-                catalogPlaylistId = intent.getStringExtra(EXTRA_ALARM_CATALOG_PLAYLIST_ID)
-                    ?.takeIf { it.isNotBlank() }
+                PendingAlarmStart(
+                    durationMinutes = intent.getIntExtra(
+                        EXTRA_ALARM_DURATION_MINUTES,
+                        AlarmDuration.DEFAULT_MINUTES
+                    ),
+                    trackId = intent.getLongExtra(EXTRA_ALARM_TRACK_ID, -1L).takeIf { it > 0L },
+                    sourceType = intent.getStringExtra(EXTRA_ALARM_SOURCE_TYPE)
+                        ?: AlarmSoundSource.TRACK.value,
+                    playlistId = intent.getLongExtra(EXTRA_ALARM_PLAYLIST_ID, -1L)
+                        .takeIf { it > 0L },
+                    shuffle = intent.getBooleanExtra(EXTRA_ALARM_SHUFFLE, false),
+                    gain = intent.getFloatExtra(EXTRA_ALARM_GAIN, AlarmEntity.DEFAULT_GAIN),
+                    // Плейлист каталога «От автора» без копии в библиотеке (v11).
+                    catalogPlaylistId = intent.getStringExtra(EXTRA_ALARM_CATALOG_PLAYLIST_ID)
+                        ?.takeIf { it.isNotBlank() }
+                )
             )
             ACTION_PLAY_MICROSOUND -> {
                 val uri = intent.getStringExtra(EXTRA_MICROSOUND_URI) ?: ""
@@ -318,24 +442,44 @@ class SoundPlaybackService : Service() {
                 val alarmSequenceId = intent.getLongExtra(EXTRA_ALARM_SEQUENCE_ID, -1L)
                 val speakerOnDurationMs = intent.getLongExtra(EXTRA_SPEAKER_ON_DURATION_MS, 0L)
                 val displayName = intent.getStringExtra(EXTRA_MICROSOUND_NAME)
-                handleMicrosoundCommand(
-                    uri = uri,
-                    gain = gain,
-                    isPinnedPrelude = isPinnedPrelude,
-                    isFakePinned = isFakePinned,
-                    alarmTriggerMs = alarmTriggerMs,
-                    alarmSequenceId = alarmSequenceId,
-                    speakerOnDurationMs = speakerOnDurationMs,
-                    displayName = displayName
-                )
+                val launchMicrosound = {
+                    handleMicrosoundCommand(
+                        uri = uri,
+                        gain = gain,
+                        isPinnedPrelude = isPinnedPrelude,
+                        isFakePinned = isFakePinned,
+                        alarmTriggerMs = alarmTriggerMs,
+                        alarmSequenceId = alarmSequenceId,
+                        speakerOnDurationMs = speakerOnDurationMs,
+                        displayName = displayName
+                    )
+                    syncPlaybackNotification()
+                    // Включая пропуск устаревшего или некорректного сигнала.
+                    stopIfIdle()
+                }
+                if (equalizerSettingsLoaded) {
+                    launchMicrosound()
+                } else {
+                    pendingMicrosoundStarts++
+                    serviceScope.launch {
+                        try {
+                            ensureEqualizerSettingsLoaded()
+                            if (!isDestroying) launchMicrosound()
+                        } finally {
+                            pendingMicrosoundStarts = (pendingMicrosoundStarts - 1).coerceAtLeast(0)
+                            if (!isDestroying) {
+                                syncPlaybackNotification()
+                                stopIfIdle()
+                            }
+                        }
+                    }
+                }
             }
-            ACTION_PAUSE -> handlePauseCommand()
-            ACTION_TOGGLE_PLAY_PAUSE -> handleTogglePlayPause()
-            ACTION_NEXT -> handleNextCommand()
-            ACTION_PREVIOUS -> handlePreviousCommand()
-            ACTION_CYCLE_PLAYBACK_MODE -> handleCyclePlaybackModeCommand()
-            ACTION_STOP -> handleStopCommand()
-            ACTION_SHUFFLE_TOGGLE -> handleToggleShuffle()
+            ACTION_PAUSE -> pause()
+            ACTION_NEXT -> next()
+            ACTION_PREVIOUS -> previous()
+            ACTION_CYCLE_PLAYBACK_MODE -> cyclePlaybackMode()
+            ACTION_SHUFFLE_TOGGLE -> toggleShuffle()
             // Очередь плейлиста передаёт привязанный UI-клиент (playQueue).
             // Action нужен только для корректного старта Foreground-сервиса.
             ACTION_PLAY_QUEUE -> Unit
@@ -344,8 +488,6 @@ class SoundPlaybackService : Service() {
         // Команда могла не запустить звук (пауза/стоп/ошибка) — убираем заглушку,
         // либо показываем уведомление уже для фактического состояния координатора.
         syncPlaybackNotification()
-
-        return START_NOT_STICKY
     }
 
     // ---------------------------------------------------------------------------------
@@ -374,7 +516,7 @@ class SoundPlaybackService : Service() {
     private fun applyPlaybackNotification(state: PlaybackNotificationState?) {
         if (isDestroying) return
         when {
-            state == null -> clearPlaybackNotification()
+            state == null -> if (!hasPendingStart()) clearPlaybackNotification()
             state.isPlaying -> showPlaybackNotification(state)
             isPlaybackNotificationVisible -> showPlaybackNotification(state)
             else -> Unit
@@ -395,15 +537,18 @@ class SoundPlaybackService : Service() {
         }
         lastNotifiedState = null
         lastPlaybackNotification = null
-        isPlaybackNotificationVisible = true
         try {
-            PlatformCompat.startForegroundMediaPlayback(
+            val started = PlatformCompat.startForegroundMediaPlayback(
                 this,
                 PlaybackNotification.ID,
                 PlaybackNotification.buildPlaceholder(this)
             )
-            Log.i(TAG, "Сервис в foreground: заглушка (звук ещё не определён)")
+            isPlaybackNotificationVisible = started
+            if (started) {
+                Log.i(TAG, "Сервис в foreground: заглушка (звук ещё не определён)")
+            }
         } catch (e: Exception) {
+            isPlaybackNotificationVisible = false
             Log.e(TAG, "Не удалось показать уведомление-заглушку: ${e.message}", e)
         }
     }
@@ -411,6 +556,16 @@ class SoundPlaybackService : Service() {
     /** Приводит уведомление к фактическому состоянию после выполнения команды. */
     private fun syncPlaybackNotification() {
         applyPlaybackNotification(coordinator.notificationState.value)
+    }
+
+    private fun refreshPlaybackNotification() {
+        if (isDestroying) return
+        serviceScope.launch {
+            if (isDestroying || !isPlaybackNotificationVisible) return@launch
+            lastNotifiedState = null
+            lastPlaybackNotification = null
+            syncPlaybackNotification()
+        }
     }
 
     private fun showPlaybackNotification(state: PlaybackNotificationState) {
@@ -425,23 +580,32 @@ class SoundPlaybackService : Service() {
 
             // Содержимое меняется только при смене состояния; повторный startForeground
             // с тем же уведомлением нужен только для выполнения требования платформы.
+            val cachedNotification = lastPlaybackNotification
             if (isPlaybackNotificationVisible &&
                 state == lastNotifiedState &&
-                lastPlaybackNotification != null
+                cachedNotification != null
             ) {
                 PlatformCompat.startForegroundMediaPlayback(
                     this,
                     PlaybackNotification.ID,
-                    lastPlaybackNotification!!
+                    cachedNotification
                 )
                 return
             }
 
             val notification = PlaybackNotification.build(this, state)
-            lastNotifiedState = state
-            lastPlaybackNotification = notification
-            isPlaybackNotificationVisible = true
-            PlatformCompat.startForegroundMediaPlayback(this, PlaybackNotification.ID, notification)
+            val shown = PlatformCompat.startForegroundMediaPlayback(
+                this,
+                PlaybackNotification.ID,
+                notification
+            )
+            if (shown) {
+                lastNotifiedState = state
+                lastPlaybackNotification = notification
+                isPlaybackNotificationVisible = true
+            } else {
+                isPlaybackNotificationVisible = false
+            }
         } catch (e: Exception) {
             // Уведомление не должно ронять сервис/воспроизведение ни на одном пути.
             Log.e(TAG, "Не удалось показать уведомление воспроизведения: ${e.message}", e)
@@ -507,11 +671,7 @@ class SoundPlaybackService : Service() {
             return
         }
         try {
-            if (state.isPlaying) {
-                dispatchCoordinatorEvent(CoordinatorEvent.UserPause)
-            } else {
-                dispatchCoordinatorEvent(CoordinatorEvent.UserResume)
-            }
+            if (state.isPlaying) pause() else resume()
         } catch (e: Exception) {
             Log.e(TAG, "Ошибка play/pause из уведомления: ${e.message}", e)
         }
@@ -565,6 +725,7 @@ class SoundPlaybackService : Service() {
                 scope = controllerScope,
                 log = { message -> Log.i(TAG, "Системная громкость: $message") }
             )
+            systemVolumeControllerScope = controllerScope
             systemVolumeController = controller
             Log.i(TAG, "SystemVolumeController: usages=$usages -> потоки=$streams")
             controllerScope.launch { controller.recoverIfPending() }
@@ -575,12 +736,14 @@ class SoundPlaybackService : Service() {
         }
     }
 
+    @OptIn(UnstableApi::class)
     private fun initExoPlayer() {
         try {
             val audioAttributes = buildPlayerAudioAttributes()
 
-            val player = ExoPlayer.Builder(this)
+            val player = ExoPlayer.Builder(this, EchoRenderersFactory(this, trackEcho))
                 .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
+                .setWakeMode(C.WAKE_MODE_LOCAL)
                 .build()
 
             player.addListener(object : Player.Listener {
@@ -628,26 +791,8 @@ class SoundPlaybackService : Service() {
                         )
                         _connectionErrorVersion.value = _connectionErrorVersion.value + 1L
                     }
-                    // Восстановленный трек не открылся до первого Play: сессию
-                    // очищаем и НЕ переходим к следующему треку (иначе музыка
-                    // зазвучала бы автоматически после перезапуска).
-                    val state = coordinator.state
-                    if (restoredPausedTrackPendingPlay &&
-                        state is CoordinatorState.MusicPlaying &&
-                        state.isPaused
-                    ) {
-                        restoredPausedTrackPendingPlay = false
-                        consecutiveTrackFailures = 0
-                        Log.w(
-                            TAG,
-                            "Восстановленный трек не открывается: сессия очищена, " +
-                                "воспроизведение не запускаем"
-                        )
-                        clearPlaybackSession()
-                        dispatchCoordinatorEvent(CoordinatorEvent.UserStop)
-                        return
-                    }
                     dispatchCoordinatorEvent(CoordinatorEvent.TrackError(current, error))
+                    if (coordinator.state is CoordinatorState.Idle) stopIfIdle()
                 }
 
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -661,6 +806,7 @@ class SoundPlaybackService : Service() {
                     )
                     if (previewing) return
                     if (isPlaying) {
+                        systemVolumeController?.onPlaybackStarted()
                         // Трек реально зазвучал: серия ошибок прервана. Счётчик
                         // сбрасывается ТОЛЬКО здесь, иначе асинхронные ошибки
                         // ExoPlayer никогда не накопятся и защита не сработает.
@@ -669,12 +815,26 @@ class SoundPlaybackService : Service() {
                     } else {
                         choppyStateMachine.processEvent(ChoppyEvent.PlaybackPaused)
                     }
+                    updateBackgroundTickers()
+                }
+
+                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    if (!playWhenReady &&
+                        (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS ||
+                            reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) &&
+                        coordinator.state.let { it is CoordinatorState.MusicPlaying && !it.isPaused }
+                    ) {
+                        Log.i(TAG, "Внешняя пауза плеера (reason=$reason): синхронизирую с координатором")
+                        pause()
+                        return
+                    }
+                    updateBackgroundTickers()
                 }
             })
             exoPlayer = player
             applyCalculatedGain()
             initMediaSession(player)
-            equalizerEngine?.attach(ExoPlayerEqualizerPlayer(player))
+            equalizerEngine?.attach(ExoPlayerEqualizerPlayer(player)) { trackEcho.delayMs = it }
         } catch (e: Exception) {
             Log.e(TAG, "Ошибка инициализации ExoPlayer: ${e.message}", e)
         }
@@ -716,24 +876,19 @@ class SoundPlaybackService : Service() {
     @OptIn(UnstableApi::class)
     private inner class CoordinatorRoutingPlayer(player: Player) : ForwardingPlayer(player) {
         override fun play() {
-            if (!isDestroying) dispatchCoordinatorEvent(CoordinatorEvent.UserResume)
+            if (!isDestroying) this@SoundPlaybackService.resume()
         }
 
         override fun pause() {
-            if (!isDestroying) dispatchCoordinatorEvent(CoordinatorEvent.UserPause)
+            if (!isDestroying) this@SoundPlaybackService.pause()
         }
 
         override fun setPlayWhenReady(playWhenReady: Boolean) {
-            if (isDestroying) return
-            if (playWhenReady) {
-                dispatchCoordinatorEvent(CoordinatorEvent.UserResume)
-            } else {
-                dispatchCoordinatorEvent(CoordinatorEvent.UserPause)
-            }
+            if (playWhenReady) play() else pause()
         }
 
         override fun stop() {
-            if (!isDestroying) dispatchCoordinatorEvent(CoordinatorEvent.UserStop)
+            if (!isDestroying) this@SoundPlaybackService.stop()
         }
 
         override fun seekTo(positionMs: Long) {
@@ -741,8 +896,15 @@ class SoundPlaybackService : Service() {
         }
 
         override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
-            if (!isDestroying) dispatchCoordinatorEvent(CoordinatorEvent.UserSeek(positionMs))
+            seekTo(positionMs)
         }
+    }
+
+    private fun getOrCreateMicrosoundPlayer(): ExoPlayer? {
+        microsoundPlayer?.let { return it }
+        if (isDestroying) return null
+        initMicrosoundPlayer()
+        return microsoundPlayer
     }
 
     private fun initMicrosoundPlayer() {
@@ -751,16 +913,21 @@ class SoundPlaybackService : Service() {
 
             val player = ExoPlayer.Builder(this)
                 .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ false)
+                .setWakeMode(C.WAKE_MODE_LOCAL)
                 .build()
 
             player.addListener(object : Player.Listener {
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    if (isPlaying) systemVolumeController?.onPlaybackStarted()
+                }
+
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     if (playbackState == Player.STATE_ENDED) {
                         // «Включение колонки» сначала отыгрывает файл полностью,
                         // затем выдерживает фиксированную паузу 10 с.
                         if (startSpeakerOnPostPauseIfNeeded()) return
-                        dispatchCoordinatorEvent(CoordinatorEvent.MicroSoundCompleted)
-                        checkStopAfterMicrosound()
+                        dispatchCoordinatorEvent(CoordinatorEvent.MicroSoundCompleted())
+                        stopIfIdle()
                     }
                 }
 
@@ -768,12 +935,11 @@ class SoundPlaybackService : Service() {
                     Log.e(TAG, "Ошибка плеера микрозвука: ${error.message}", error)
                     dispatchCoordinatorEvent(CoordinatorEvent.MicroSoundError(error))
                     refreshAlarmSequenceState()
-                    checkStopAfterMicrosound()
+                    stopIfIdle()
                 }
             })
 
             microsoundPlayer = player
-            equalizerEngine?.attach(ExoPlayerEqualizerPlayer(player))
         } catch (e: Exception) {
             Log.e(TAG, "Ошибка инициализации microsoundPlayer: ${e.message}", e)
         }
@@ -789,7 +955,10 @@ class SoundPlaybackService : Service() {
         speakerOnDurationMs: Long = 0L,
         displayName: String? = null
     ) {
-        if (uri.isBlank()) return
+        if (uri.isBlank()) {
+            Log.w(TAG, "Микрозвук без URI пропущен")
+            return
+        }
 
         // Этап 4: «Часы тишины» важнее всех микрозвуков. Настройки уже лежат
         // в координаторе (сервис подписан на тот же DataStore), поэтому здесь —
@@ -801,8 +970,6 @@ class SoundPlaybackService : Service() {
                 "Микрозвук пропущен: сейчас «Часы тишины» " +
                     "(pinned=$isPinnedPrelude, fake=$isFakePinned)"
             )
-            releaseMicrosoundOutsideSession()
-            checkStopAfterMicrosound()
             return
         }
 
@@ -827,13 +994,8 @@ class SoundPlaybackService : Service() {
             return
         }
 
-        if (isPinnedPrelude && speakerOnDurationMs <= 0L) {
-            Log.w(TAG, "Включение колонки пропущено: неизвестна длительность звука")
-            return
-        }
-
-        if (isFakePinned && speakerOnDurationMs <= 0L) {
-            Log.w(TAG, "Фейк-включение колонки пропущено: неизвестна длительность звука")
+        if ((isPinnedPrelude || isFakePinned) && speakerOnDurationMs <= 0L) {
+            Log.w(TAG, "Включение колонки пропущено: неизвестна длительность звука (fake=$isFakePinned)")
             return
         }
 
@@ -893,20 +1055,16 @@ class SoundPlaybackService : Service() {
         // Для предзвука страховка покрывает полную длительность файла и 10-секундную
         // паузу; звук никогда не обрезается ради будильника. Для фейка — полную
         // длительность того же файла и запас, как у обычного микрозвука.
-        // Длительность файла — МЕДИАвремя; при ускоренном воспроизведении реальное
-        // время больше/меньше, поэтому watchdog считается через PlaybackTiming.
-        val wallSpeakerOnMs = PlaybackTiming.wallClockMs(speakerOnDurationMs, equalizerSettings)
+        // Эквалайзер на микрозвуки не действует, поэтому они всегда играют на 1x.
         val maxDurationMs = when {
             isPinnedPrelude -> {
-                val sequenceMs = wallSpeakerOnMs +
+                val sequenceMs = speakerOnDurationMs +
                     PinnedMicrosoundCalculator.SPEAKER_ON_POST_PAUSE_MS
                 val untilAlarmMs = (alarmTriggerMs - System.currentTimeMillis()).coerceAtLeast(0L)
                 maxOf(sequenceMs, untilAlarmMs) + SPEAKER_ON_SEQUENCE_GRACE_MS
             }
-            isFakePinned -> wallSpeakerOnMs + SPEAKER_ON_SEQUENCE_GRACE_MS
-            // Обычный микрозвук: медиадлительность неизвестна, поэтому страховка
-            // задана в реальном времени для 1x и растягивается на медленной скорости.
-            else -> PlaybackTiming.wallClockMs(ORDINARY_MICROSOUND_WATCHDOG_MS, equalizerSettings)
+            isFakePinned -> speakerOnDurationMs + SPEAKER_ON_SEQUENCE_GRACE_MS
+            else -> ORDINARY_MICROSOUND_WATCHDOG_MS
         }
 
         dispatchCoordinatorEvent(
@@ -927,7 +1085,6 @@ class SoundPlaybackService : Service() {
         if (coordinator.state !is CoordinatorState.MicroSoundActive) {
             Log.i(TAG, "Микрозвук не запущен: событие отклонено координатором")
             releaseMicrosoundOutsideSession()
-            checkStopAfterMicrosound()
         }
     }
 
@@ -965,38 +1122,61 @@ class SoundPlaybackService : Service() {
         }
 
         speakerOnPauseJob = serviceScope.launch {
-            delay(PinnedMicrosoundCalculator.SPEAKER_ON_POST_PAUSE_MS)
-            if (!isActive) return@launch
-
-            // Если файл оказался короче метаданных (или звук остановлен раньше),
-            // не запускаем музыку раньше T: до самого будильника сохраняем тишину
-            // и защиту от других микрозвуков. Но если до T ещё далеко (смена часов,
-            // ошибка в метаданных), держать приоритет MICROSOUND часами нельзя:
-            // последовательность завершается, музыку запустит сам будильник в T.
-            val remainingUntilAlarmMs = (activeAlarmTriggerMs - System.currentTimeMillis())
-                .coerceAtLeast(0L)
-            if (remainingUntilAlarmMs > 0L) {
-                if (!PinnedMicrosoundCalculator.shouldHoldSilenceUntilAlarm(remainingUntilAlarmMs)) {
-                    Log.w(
-                        TAG,
-                        "Включение колонки: звук закончился раньше расчётного, до будильника " +
-                            "ещё $remainingUntilAlarmMs мс — последовательность завершается, " +
-                            "музыку запустит будильник в T=$activeAlarmTriggerMs"
-                    )
-                } else {
-                    Log.i(
-                        TAG,
-                        "Включение колонки: тишина до будильника ещё $remainingUntilAlarmMs мс"
-                    )
-                    delay(remainingUntilAlarmMs)
-                    if (!isActive) return@launch
+            val wakeLock = PlatformCompat.acquireTimedWakeLock(
+                context = this@SoundPlaybackService,
+                tag = SPEAKER_ON_WAKELOCK_TAG,
+                timeoutMs = PinnedMicrosoundCalculator.SPEAKER_ON_POST_PAUSE_MS +
+                    SPEAKER_ON_WAKELOCK_MARGIN_MS
+            )
+            try {
+                // Считаем паузу по elapsedRealtime: если CPU всё же засыпал,
+                // пауза не растягивается на дополнительные 10 с после пробуждения.
+                val pauseEndElapsedMs = SystemClock.elapsedRealtime() +
+                    PinnedMicrosoundCalculator.SPEAKER_ON_POST_PAUSE_MS
+                while (isActive) {
+                    val remainingPauseMs = pauseEndElapsedMs - SystemClock.elapsedRealtime()
+                    if (remainingPauseMs <= 0L) break
+                    delay(remainingPauseMs.coerceAtMost(CHOPPY_TICK_MS))
                 }
-            }
+                if (!isActive) return@launch
 
-            Log.i(TAG, "Включение колонки: пауза завершена, продолжаем последовательность")
-            dispatchCoordinatorEvent(CoordinatorEvent.MicroSoundCompleted)
-            refreshAlarmSequenceState()
-            checkStopAfterMicrosound()
+                // Если файл оказался короче метаданных (или звук остановлен раньше),
+                // не запускаем музыку раньше T: до самого будильника сохраняем тишину
+                // и защиту от других микрозвуков. Но если до T ещё далеко (смена часов,
+                // ошибка в метаданных), держать приоритет MICROSOUND часами нельзя:
+                // последовательность завершается, музыку запустит сам будильник в T.
+                val remainingUntilAlarmMs = (activeAlarmTriggerMs - System.currentTimeMillis())
+                    .coerceAtLeast(0L)
+                if (remainingUntilAlarmMs > 0L) {
+                    if (!PinnedMicrosoundCalculator.shouldHoldSilenceUntilAlarm(remainingUntilAlarmMs)) {
+                        Log.w(
+                            TAG,
+                            "Включение колонки: звук закончился раньше расчётного, до будильника " +
+                                "ещё $remainingUntilAlarmMs мс — последовательность завершается, " +
+                                "музыку запустит будильник в T=$activeAlarmTriggerMs"
+                        )
+                    } else {
+                        Log.i(
+                            TAG,
+                            "Включение колонки: тишина до будильника ещё $remainingUntilAlarmMs мс"
+                        )
+                        val alarmWaitEndElapsedMs = SystemClock.elapsedRealtime() + remainingUntilAlarmMs
+                        while (isActive) {
+                            val leftMs = alarmWaitEndElapsedMs - SystemClock.elapsedRealtime()
+                            if (leftMs <= 0L) break
+                            delay(leftMs.coerceAtMost(CHOPPY_TICK_MS))
+                        }
+                        if (!isActive) return@launch
+                    }
+                }
+
+                Log.i(TAG, "Включение колонки: пауза завершена, продолжаем последовательность")
+                dispatchCoordinatorEvent(CoordinatorEvent.MicroSoundCompleted())
+                refreshAlarmSequenceState()
+                stopIfIdle()
+            } finally {
+                PlatformCompat.releaseWakeLockSafely(wakeLock)
+            }
         }
         return true
     }
@@ -1017,16 +1197,35 @@ class SoundPlaybackService : Service() {
         activeAudioFocusRequest = null
     }
 
-    private fun checkStopAfterMicrosound() {
-        // Будильник ждёт окончания предзвука или уже готовится к старту —
-        // сервис останавливать нельзя.
-        if (pendingAlarmStart != null || isAlarmStarting) return
+    private suspend fun ensureEqualizerSettingsLoaded() {
+        if (equalizerSettingsLoaded) return
+        try {
+            val loaded = withContext(Dispatchers.IO) {
+                VibraTunerApplication.instance.equalizerRepository.settings.first()
+            }
+            if (!equalizerSettingsLoaded) {
+                equalizerSettings = loaded
+                equalizerSettingsLoaded = true
+                equalizerEngine?.apply(loaded)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Не удалось загрузить настройки громкости перед запуском: ${e.message}", e)
+        }
+    }
+
+    private fun hasPendingStart(): Boolean =
+        pendingAlarmStart != null || startLoader.isLoading || awaitingBluetooth.isNotEmpty() ||
+            pendingMicrosoundStarts > 0
+
+    private fun stopIfIdle() {
+        if (hasPendingStart()) return
         if (coordinator.state is CoordinatorState.Idle &&
             _serviceState.value.currentTrack == null
         ) {
             releaseMicrosoundOutsideSession()
-            Log.i(TAG, "Микрозвук вне музыкальной сессии завершен, остановка Foreground Service")
-            // currentSound уже null: уведомление убирается тем же путём, что и всегда.
+            Log.i(TAG, "Нет активного звука или ожидающего запуска, остановка сервиса")
             clearPlaybackNotification()
             stopSelf()
         }
@@ -1037,7 +1236,7 @@ class SoundPlaybackService : Service() {
 
         // Подписка на желаемое усиление музыки
         serviceScope.launch {
-            app.preferencesDataStore.currentGainFlow.collectLatest { gain ->
+            app.preferencesDataStore.currentGainFlow.distinctUntilChanged().collect { gain ->
                 currentGain = gain
                 applyCalculatedGain()
             }
@@ -1045,7 +1244,7 @@ class SoundPlaybackService : Service() {
 
         // Подписка на длительность нарастания громкости
         serviceScope.launch {
-            app.preferencesDataStore.volumeRampDurationSecFlow.collectLatest { rampSec ->
+            app.preferencesDataStore.volumeRampDurationSecFlow.distinctUntilChanged().collect { rampSec ->
                 volumeRampDurationSec = rampSec
             }
         }
@@ -1053,18 +1252,17 @@ class SoundPlaybackService : Service() {
         // Этап 4: глобальные «Часы тишины» для ФИНАЛЬНОЙ проверки в координаторе
         // перед любым микрозвуком. Источник тот же DataStore, что у планировщика.
         serviceScope.launch {
-            app.preferencesDataStore.quietHoursFlow.collectLatest { settings ->
+            app.preferencesDataStore.quietHoursFlow.distinctUntilChanged().collect { settings ->
                 coordinator.updateQuietHours(settings)
             }
         }
 
         // Подписка на режим shuffle
         serviceScope.launch {
-            app.preferencesDataStore.shuffleEnabledFlow.collectLatest { shuffle ->
+            app.preferencesDataStore.shuffleEnabledFlow.distinctUntilChanged().collectLatest { shuffle ->
                 shuffleEnabled = shuffle
                 rebuildPlaybackOrder()
                 rebuildQueueOrder()
-                updateServiceState(shuffle = shuffleEnabled)
             }
         }
 
@@ -1074,23 +1272,33 @@ class SoundPlaybackService : Service() {
         // питают SystemVolumeController (часть 3): второго источника нет.
         serviceScope.launch {
             combine(
-                app.equalizerRepository.settings,
-                coordinator.appIsAudible
-            ) { settings, audible -> settings to audible }
+                app.equalizerRepository.settings.distinctUntilChanged(),
+                coordinator.appIsAudible,
+                coordinator.currentSound
+            ) { settings, _, _ -> settings }
                 // Ошибка чтения настроек (повреждённый DataStore и т.п.) НИКОГДА
                 // не оставляет системную громкость поднятой: сразу возвращаем
                 // исходный уровень и пишем в лог. Эффекты при этом уже
                 // освобождены, если ошибка пришла из движка (он ловит сам).
                 .catch { e ->
                     Log.e(TAG, "Настройки эквалайзера недоступны: ${e.message}", e)
+                    equalizerSettings = equalizerSettings.copy(scheduledFromMax = false)
                     systemVolumeController?.restoreImmediately()
                 }
-                .collectLatest { (settings, audible) ->
+                .collectLatest { settings ->
                     // Настройки сохраняются для композиции громкости и таймингов
                     // (проверка скорости/ON-OFF), затем применяются к эффектам.
+                    equalizerSettingsLoaded = true
+                    val modeChanged = equalizerSettings.scheduledFromMax != settings.scheduledFromMax
                     equalizerSettings = settings
+                    if (modeChanged) {
+                        applyCalculatedGain()
+                        (coordinator.state as? CoordinatorState.MicroSoundActive)?.let {
+                            microsoundPlayer?.volume = VolumeCalculator.scheduledPlayerGain(it.gain, settings)
+                        }
+                    }
                     equalizerEngine?.apply(settings)
-                    systemVolumeController?.update(settings, audible)
+                    updateSystemVolume()
                 }
         }
 
@@ -1102,12 +1310,14 @@ class SoundPlaybackService : Service() {
                 app.preferencesDataStore.choppyPauseMinutesFlow
             ) { enabled, playMin, pauseMin ->
                 Triple(enabled, playMin, pauseMin)
-            }.collectLatest { (enabled, playMin, pauseMin) ->
+            }.distinctUntilChanged().collectLatest { (enabled, playMin, pauseMin) ->
                 choppyStateMachine.processEvent(
                     ChoppyEvent.Configure(
                         enabled = enabled,
                         playIntervalMs = playMin * 60_000L,
-                        pauseIntervalMs = pauseMin * 60_000L
+                        pauseIntervalMs = pauseMin * 60_000L,
+                        musicPlaying = coordinator.state is CoordinatorState.MusicPlaying &&
+                            exoPlayer?.isPlaying == true
                     )
                 )
                 // Выключили прерывистую музыку во время окна тишины: звук обязан
@@ -1129,21 +1339,51 @@ class SoundPlaybackService : Service() {
         }
     }
 
-    private fun startChoppyTicker() {
-        choppyTickerJob?.cancel()
+    private fun needsChoppyTicker(): Boolean =
+        !isDestroying && (
+            _serviceState.value.sleepTimer != null ||
+                coordinator.state is CoordinatorState.MicroSoundActive ||
+                coordinator.state is CoordinatorState.ChoppyPauseActive ||
+                choppySilentWindow.isActive ||
+                exoPlayer?.playWhenReady == true
+            )
+
+    private fun needsSessionAutoSave(): Boolean =
+        !isDestroying &&
+            exoPlayer?.playWhenReady == true &&
+            coordinator.state !is CoordinatorState.Previewing
+
+    private fun updateBackgroundTickers() {
+        if (needsChoppyTicker()) {
+            ensureChoppyTickerRunning()
+        }
+        if (needsSessionAutoSave()) {
+            ensureSessionAutoSaveRunning()
+        }
+    }
+
+    private fun ensureChoppyTickerRunning() {
+        if (choppyTickerJob?.isActive == true) return
         choppyTickerJob = serviceScope.launch {
             // Дельта считается по elapsedRealtime: он идёт и в глубоком сне,
             // в отличие от delay/uptime. Если процесс всё же замер, первый
             // проснувшийся тик даёт большую дельту и окно корректно завершается.
             var lastTickElapsedMs = SystemClock.elapsedRealtime()
-            while (isActive) {
+            while (isActive && needsChoppyTicker()) {
                 delay(CHOPPY_TICK_MS)
                 val nowElapsedMs = SystemClock.elapsedRealtime()
+                expireSleepTimerIfDue(nowElapsedMs)
                 val deltaMs = (nowElapsedMs - lastTickElapsedMs).coerceAtLeast(0L)
                 lastTickElapsedMs = nowElapsedMs
 
                 // Страховка (Watchdog) координатора от зависших состояний паузы или микрозвука
+                val wasMicrosound = coordinator.state is CoordinatorState.MicroSoundActive
                 dispatchCoordinatorEvent(CoordinatorEvent.WatchdogTimeoutTick(System.currentTimeMillis()))
+                if (wasMicrosound && coordinator.state !is CoordinatorState.MicroSoundActive) {
+                    // После таймаута колбэка STATE_ENDED не будет.
+                    refreshAlarmSequenceState()
+                    stopIfIdle()
+                }
 
                 // Последняя страховка усиления: окно тишины ни при каких условиях
                 // не длится дольше своего срока + запас, иначе музыка осталась бы
@@ -1214,25 +1454,23 @@ class SoundPlaybackService : Service() {
         VolumeCalculator.effectiveVolumes(
             sessionVolume = VolumeCalculator.calculateTargetMusicGain(
                 alarmGain = alarmGain,
-                currentGain = currentGain
+                currentGain = currentGain,
+                settings = equalizerSettings
             ),
             microsoundVolume = VolumeCalculator.NEUTRAL_GAIN,
             duckingFactor = duckingFactor,
             settings = equalizerSettings
         ).music
 
-    /**
-     * Громкость микрозвука: собственное усиление микрозвука ОТНОСИТЕЛЬНО
-     * громкости сеанса (во время сигнала) × ducking. Вне сеанса громкость
-     * сеанса нейтральная, поэтому поведение прежнее.
-     */
-    private fun microsoundVolume(ownGain: Float): Float =
-        VolumeCalculator.effectiveVolumes(
-            sessionVolume = alarmGain ?: VolumeCalculator.NEUTRAL_GAIN,
-            microsoundVolume = ownGain,
-            duckingFactor = VolumeCalculator.NEUTRAL_GAIN,
-            settings = equalizerSettings
-        ).microsound
+    // Слышимый источник может смениться при неизменном appIsAudible (например, внутри сеанса).
+    private fun updateSystemVolume() {
+        val micro = coordinator.state as? CoordinatorState.MicroSoundActive
+        systemVolumeController?.update(
+            equalizerSettings,
+            coordinator.appIsAudible.value,
+            scheduledLevel = micro?.gain ?: alarmGain
+        )
+    }
 
     private fun applyCalculatedGain() {
         if (isVolumeRampActive) {
@@ -1266,8 +1504,38 @@ class SoundPlaybackService : Service() {
         choppySilentWindow.end()
         applyCalculatedGain()
         if (wasActive) {
+            // При досрочном выходе (в том числе seek, смена трека или
+            // микрозвук) остаток окна не переносится в следующий цикл.
+            if (choppyStateMachine.state is ChoppyState.InChoppyPause) {
+                choppyStateMachine.processEvent(ChoppyEvent.PlaybackStopped)
+                if (exoPlayer?.isPlaying == true) {
+                    choppyStateMachine.processEvent(ChoppyEvent.PlaybackStarted)
+                }
+            }
             Log.i(TAG, "Окно тишины прерывистой музыки закрыто: $reason; усиление музыки восстановлено")
         }
+    }
+
+    /** null отменяет таймер. Запускать и менять таймер можно и во время паузы. */
+    fun setSleepTimer(minutes: Int?) {
+        val state = _serviceState.value
+        if (minutes != null) {
+            if (coordinator.alarmMusicActive) return
+            if (state.sleepTimer == null && state.currentTrack == null) return
+        }
+        val timer = minutes?.let { SleepTimer.start(it, SystemClock.elapsedRealtime()) ?: return }
+        _serviceState.value = state.copy(sleepTimer = timer)
+        updateBackgroundTickers()
+    }
+
+    private fun expireSleepTimerIfDue(nowMs: Long) {
+        val timer = _serviceState.value.sleepTimer ?: return
+        if (timer.remainingMs(nowMs) > 0) return
+        setSleepTimer(null)
+        val actions = coordinator.expireSleepTimer()
+        if (!coordinator.appIsAudible.value) updateSystemVolume()
+        actions.forEach(::executeAction)
+        updateSystemVolume()
     }
 
     /** Завершает режим будильника: усиление снова берётся по источнику, повтор трека выключен. */
@@ -1277,28 +1545,13 @@ class SoundPlaybackService : Service() {
     }
 
     private fun rebuildPlaybackOrder() {
-        if (playlist.isEmpty()) {
-            playbackOrder = emptyList()
-            currentOrderIndex = 0
-            return
-        }
+        playbackOrder = buildQueueOrder(playlist.size)
+        syncLibraryPosition(_serviceState.value.currentTrack)
+    }
 
-        val size = playlist.size
-        playbackOrder = if (shuffleEnabled) {
-            (0 until size).shuffled()
-        } else {
-            (0 until size).toList()
-        }
-
-        // Синхронизируем currentOrderIndex с текущим треком
-        val current = _serviceState.value.currentTrack
-        if (current != null) {
-            val trackIndexInPlaylist = playlist.indexOfFirst { it.id == current.id }
-            val indexInOrder = playbackOrder.indexOf(trackIndexInPlaylist)
-            if (indexInOrder != -1) {
-                currentOrderIndex = indexInOrder
-            }
-        }
+    private fun syncLibraryPosition(track: TrackEntity?) {
+        currentOrderIndex = TrackQueueSelector.positionInOrder(playlist, playbackOrder, track?.uri)
+            ?: 0
     }
 
     /**
@@ -1310,15 +1563,22 @@ class SoundPlaybackService : Service() {
      * Недоступный трек пропускается с записью в лог; если недоступны все треки,
      * воспроизведение корректно останавливается (см. [advanceToNextTrack]).
      */
-    fun playQueue(tracks: List<TrackEntity>, startIndex: Int = 0) {
+    fun playQueue(
+        tracks: List<TrackEntity>,
+        startIndex: Int = 0,
+        origin: PlaybackOrigin = PlaybackOrigin.Library
+    ) {
+        if (musicCommandBlocked()) return
         if (tracks.isEmpty()) {
             Log.w(TAG, "Очередь пуста: воспроизведение не запущено")
             return
         }
+        startLoader.cancel()
         clearAlarmMode()
         cancelVolumeRamp()
         consecutiveTrackFailures = 0
         alarmQueueActive = false
+        currentOrigin = origin
         queueTracks = tracks
         val safeStartIndex = startIndex.coerceIn(0, tracks.lastIndex)
         queueOrder = buildQueueOrder(tracks.size)
@@ -1341,22 +1601,10 @@ class SoundPlaybackService : Service() {
         // Очередь будильника строит сам будильник при срабатывании: глобальный
         // shuffle не должен менять её порядок посреди сигнала.
         if (alarmQueueActive) return
-        if (queueTracks.isEmpty()) {
-            queueOrder = emptyList()
-            queueIndex = 0
-            return
-        }
-        val currentId = _serviceState.value.currentTrack?.id
-        val currentTrackIndex = if (currentId == null) {
-            -1
-        } else {
-            queueTracks.indexOfFirst { it.id == currentId }
-        }
         queueOrder = buildQueueOrder(queueTracks.size)
-        if (currentTrackIndex >= 0) {
-            val indexInOrder = queueOrder.indexOf(currentTrackIndex)
-            if (indexInOrder >= 0) queueIndex = indexInOrder
-        }
+        queueIndex = TrackQueueSelector.positionInOrder(
+            queueTracks, queueOrder, _serviceState.value.currentTrack?.uri
+        ) ?: 0
     }
 
     /** Очередь больше не нужна: следующий трек снова берётся из библиотеки. */
@@ -1365,34 +1613,67 @@ class SoundPlaybackService : Service() {
         queueOrder = emptyList()
         queueIndex = 0
         alarmQueueActive = false
+        currentOrigin = PlaybackOrigin.Library
     }
 
     /** Размер текущего источника треков — для страховки от бесконечного перебора ошибок. */
     private fun currentSourceSize(): Int =
         if (queueTracks.isNotEmpty()) queueTracks.size else playlist.size
 
+    // Координатор отклонит эту команду. До этого нельзя сбрасывать очередь,
+    // таймер сеанса или усиление музыки, к которой вернётся микрозвук.
+    private fun musicCommandBlocked(): Boolean {
+        if (coordinator.state !is CoordinatorState.MicroSoundActive) return false
+        Log.w(TAG, "Команда музыки отклонена: воспроизводится микрозвук")
+        return true
+    }
+
+    fun stopGenerator() {
+        if (_serviceState.value.currentTrack?.uri != LIVE_GENERATOR_URI || musicCommandBlocked()) return
+        if (coordinator.state is CoordinatorState.Previewing) return
+        stop()
+    }
+
     fun playTrack(track: TrackEntity) {
+        if (musicCommandBlocked()) return
+        startLoader.cancel()
         // Ручной запуск всегда выходит из режима будильника.
         clearAlarmMode()
         cancelVolumeRamp()
         // Трек выбран в библиотеке: порядок снова библиотечный (как до этапа 2).
         clearActiveQueue()
+        currentOrigin = if (track.uri == LIVE_GENERATOR_URI) {
+            PlaybackOrigin.Generator
+        } else {
+            PlaybackOrigin.Library
+        }
+        syncLibraryPosition(track)
         consecutiveTrackFailures = 0
         dispatchCoordinatorEvent(CoordinatorEvent.UserPlay(track))
     }
 
-    fun playTrackById(trackId: Long) {
-        val track = playlist.firstOrNull { it.id == trackId }
-        if (track != null) {
-            playTrack(track)
+    private fun playTrackById(trackId: Long) {
+        if (musicCommandBlocked()) return
+        startLoader.startTrack(trackId, playlist, lookup = { id ->
+            VibraTunerApplication.instance.database.trackDao().getTrackById(id)
+        }) { track ->
+            if (track == null) {
+                Log.w(TAG, "Трек id=$trackId больше не найден, запуск пропущен")
+                stopIfIdle()
+            } else {
+                playTrack(track)
+            }
         }
     }
 
     fun pause() {
+        if (musicCommandBlocked()) return
+        startLoader.cancel()
         clearAlarmMode()
         cancelVolumeRamp()
         alarmDurationJob?.cancel()
         dispatchCoordinatorEvent(CoordinatorEvent.UserPause)
+        stopIfIdle()
     }
 
     // ---------------------------------------------------------------------------------
@@ -1407,13 +1688,13 @@ class SoundPlaybackService : Service() {
     // ---------------------------------------------------------------------------------
 
     /** Начать/заменить предпрослушивание трека (низший приоритет, покой или пауза). */
-    fun startPreview(track: TrackEntity) {
+    fun startPreview(track: TrackEntity, isMicrosound: Boolean = false) {
         // Музыка на паузе: запоминаем позицию, чтобы координатор вернул её на
         // паузу ровно там же после прослушивания (сессия не теряется).
         val paused = coordinator.state.let { it is CoordinatorState.MusicPlaying && it.isPaused }
         val positionMs = if (paused) getPlaybackPosition().positionMs else 0L
         dispatchCoordinatorEvent(
-            CoordinatorEvent.PreviewPlay(track = track, pausedPositionMs = positionMs)
+            CoordinatorEvent.PreviewPlay(track, positionMs, isMicrosound)
         )
     }
 
@@ -1426,15 +1707,17 @@ class SoundPlaybackService : Service() {
      * Переключатель строки окна выбора: тот же трек — остановить, другой — начать.
      * Решение принимается по состоянию координатора, а не по состоянию UI.
      */
-    fun togglePreview(track: TrackEntity) {
+    fun togglePreview(track: TrackEntity, isMicrosound: Boolean = false) {
         if (coordinator.previewTrackUri.value == track.uri) {
             stopPreview()
         } else {
-            startPreview(track)
+            startPreview(track, isMicrosound)
         }
     }
 
     fun resume() {
+        if (musicCommandBlocked()) return
+        startLoader.cancel()
         cancelVolumeRamp()
         dispatchCoordinatorEvent(CoordinatorEvent.UserResume)
     }
@@ -1473,20 +1756,9 @@ class SoundPlaybackService : Service() {
         }
     }
 
-    fun togglePlayPause() {
-        if (exoPlayer?.isPlaying == true) {
-            pause()
-        } else {
-            val current = _serviceState.value.currentTrack
-            if (current != null) {
-                resume()
-            } else if (playlist.isNotEmpty()) {
-                playTrack(playlist.first())
-            }
-        }
-    }
-
     fun next() {
+        if (musicCommandBlocked()) return
+        startLoader.cancel()
         clearAlarmMode()
         cancelVolumeRamp()
         dispatchCoordinatorEvent(CoordinatorEvent.UserNext)
@@ -1498,6 +1770,8 @@ class SoundPlaybackService : Service() {
      * Ручное управление идёт тем же путём, что next(): сброс режима будильника.
      */
     fun previous() {
+        if (musicCommandBlocked()) return
+        startLoader.cancel()
         clearAlarmMode()
         cancelVolumeRamp()
         val mediaPositionMs = try {
@@ -1521,6 +1795,10 @@ class SoundPlaybackService : Service() {
     }
 
     fun stop() {
+        startLoader.cancel()
+        restoreSessionJob?.cancel()
+        awaitingBluetooth.clear()
+        setSleepTimer(null)
         clearAlarmMode()
         cancelVolumeRamp()
         // Пользовательская остановка закрывает окно тишины: усиление музыки
@@ -1530,7 +1808,6 @@ class SoundPlaybackService : Service() {
         // немедленно, без grace-задержки (часть 3).
         systemVolumeController?.restoreImmediately()
         alarmDurationJob?.cancel()
-        restoredPausedTrackPendingPlay = false
         // Остановка пользователем завершает и очередь плейлиста.
         clearActiveQueue()
         consecutiveTrackFailures = 0
@@ -1544,6 +1821,8 @@ class SoundPlaybackService : Service() {
         activeAlarmTriggerMs = 0L
         choppyStateMachine.processEvent(ChoppyEvent.PlaybackStopped)
         dispatchCoordinatorEvent(CoordinatorEvent.UserStop)
+        releaseMicrosoundOutsideSession()
+        stopIfIdle()
     }
 
     /**
@@ -1667,6 +1946,7 @@ class SoundPlaybackService : Service() {
         val soundBefore = coordinator.currentSound.value
         Log.i(TAG, "stopCurrent(): вызов для звука $soundBefore")
         val actions = coordinator.stopCurrent()
+        updateSystemVolume()
         for (action in actions) {
             executeAction(action)
         }
@@ -1678,7 +1958,7 @@ class SoundPlaybackService : Service() {
         )
         maybeStartPendingAlarm()
         refreshAlarmSequenceState()
-        checkStopAfterMicrosound()
+        stopIfIdle()
     }
 
     /**
@@ -1705,11 +1985,13 @@ class SoundPlaybackService : Service() {
         activeAlarmTriggerMs = 0L
         // Предзвук завершается как естественное окончание (обычный путь координатора):
         // музыка/очередь восстанавливаются, а не уничтожаются событием UserStop.
-        microsoundPlayer?.stop()
         val actions = coordinator.processEvent(CoordinatorEvent.MicroSoundCompleted())
+        if (!coordinator.appIsAudible.value) updateSystemVolume()
+        microsoundPlayer?.stop()
         for (action in actions) executeAction(action)
+        updateSystemVolume()
         refreshAlarmSequenceState()
-        checkStopAfterMicrosound()
+        stopIfIdle()
     }
 
     fun toggleShuffle() {
@@ -1719,7 +2001,6 @@ class SoundPlaybackService : Service() {
     }
 
     private fun handlePlayCommand(trackId: Long) {
-        cancelVolumeRamp()
         if (trackId != -1L) {
             playTrackById(trackId)
         } else {
@@ -1727,26 +2008,11 @@ class SoundPlaybackService : Service() {
         }
     }
 
-    private fun handleAlarmStartCommand(
-        durationMinutes: Int,
-        trackId: Long?,
-        sourceType: String,
-        playlistId: Long?,
-        shuffle: Boolean,
-        gain: Float,
-        catalogPlaylistId: String? = null
-    ) {
+    private fun handleAlarmStartCommand(request: PendingAlarmStart) {
+        startLoader.cancel()
         val currentState = coordinator.state
         if (currentState is CoordinatorState.MicroSoundActive) {
-            pendingAlarmStart = PendingAlarmStart(
-                durationMinutes = durationMinutes,
-                trackId = trackId,
-                sourceType = sourceType,
-                playlistId = playlistId,
-                shuffle = shuffle,
-                gain = gain,
-                catalogPlaylistId = catalogPlaylistId
-            )
+            pendingAlarmStart = request
             pinnedAlarmWaitJob?.cancel()
 
             if (currentState.isPinnedAlarmPrelude) {
@@ -1767,14 +2033,12 @@ class SoundPlaybackService : Service() {
                     "не позже ${ALARM_WAIT_GRACE_MS / 1000} с"
             )
             pinnedAlarmWaitJob = serviceScope.launch {
-                delay(ALARM_WAIT_GRACE_MS)
+                delay((request.waitDeadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
                 forceStartPendingAlarm()
             }
             return
         }
-        // Будильник важнее окна тишины: окно не должно откладывать сигнал
-        cancelChoppyPauseIfActive()
-        startAlarmNow(durationMinutes, trackId, sourceType, playlistId, shuffle, gain, catalogPlaylistId)
+        startAlarmNow(request)
     }
 
     /**
@@ -1799,15 +2063,7 @@ class SoundPlaybackService : Service() {
      * СУЩЕСТВУЮЩЕЙ длительности сигнала. Пропущенный будильник (плейлиста нет
      * или он пуст) не меняет воспроизведение музыки.
      */
-    private fun startAlarmNow(
-        durationMinutes: Int,
-        trackId: Long?,
-        sourceType: String,
-        playlistId: Long?,
-        shuffle: Boolean,
-        gain: Float,
-        catalogPlaylistId: String? = null
-    ) {
+    private fun startAlarmNow(request: PendingAlarmStart) {
         pendingAlarmStart = null
         pinnedAlarmWaitJob?.cancel()
         pinnedAlarmWaitJob = null
@@ -1817,220 +2073,89 @@ class SoundPlaybackService : Service() {
         val preludeTriggerMs = activeAlarmTriggerMs
         activeAlarmSequenceId = -1L
         activeAlarmTriggerMs = 0L
-        isAlarmStarting = true
-
-        Log.i(
-            TAG,
-            "Запуск по будильнику, длительность сигнала: $durationMinutes мин, " +
-                "source=$sourceType, trackId=$trackId, playlistId=$playlistId, " +
-                "catalogPlaylistId=$catalogPlaylistId, shuffle=$shuffle, gain=$gain"
-        )
-        serviceScope.launch {
-            var skipped = false
-            try {
-                releaseMicrosoundOutsideSession()
-                // Источник PLAYLIST: либо локальный плейлист (`playlistId`), либо
-                // плейлист каталога «От автора» без копии в библиотеке (`catalogPlaylistId`).
-                val isPlaylist = AlarmSoundSource.fromValue(sourceType) ==
-                    AlarmSoundSource.PLAYLIST && (playlistId != null || catalogPlaylistId != null)
-                if (isPlaylist) {
-                    skipped = !startAlarmPlaylistNow(
-                        durationMinutes = durationMinutes,
-                        playlistId = playlistId,
-                        catalogPlaylistId = catalogPlaylistId,
-                        shuffle = shuffle,
-                        gain = gain,
-                        preludeTriggerMs = preludeTriggerMs
-                    )
-                } else {
-                    startAlarmTrackNow(
-                        durationMinutes = durationMinutes,
-                        trackId = trackId,
-                        gain = gain,
-                        preludeTriggerMs = preludeTriggerMs
-                    )
-                }
-            } finally {
-                isAlarmStarting = false
-                if (skipped) {
-                    // Срабатывание пропущено: координатор и музыка не тронуты.
-                    // Если сервис поднимали только ради будильника, он больше не нужен.
-                    stopIdleServiceAfterSkippedAlarm()
-                }
+        val isPlaylist = AlarmSoundSource.fromValue(request.sourceType) == AlarmSoundSource.PLAYLIST
+        Log.i(TAG, "Подготовка сеанса: $request")
+        releaseMicrosoundOutsideSession()
+        startLoader.start(load = {
+            ensureEqualizerSettingsLoaded()
+            if (isPlaylist) loadAlarmQueue(request)
+            else playlist.ifEmpty { VibraTunerApplication.instance.database.trackDao().getAllTracks() }
+        }) { tracks ->
+            if (!canStartScheduledSound()) {
+                stopIfIdle()
+                return@start
             }
-        }
-    }
-
-    /**
-     * Плейлист будильника: очередь из сохранённого порядка (или shuffle).
-     *
-     * Локальный плейлист читается из Room; плейлист каталога «От автора» —
-     * из кеша манифеста ([catalogPlaylistId]) без добавления в библиотеку.
-     * Очередь в обоих случаях строится ОДНОЙ чистой функцией
-     * [AlarmPlaylistQueue.build] и играет прежним путём координатора: локально
-     * скачанный файл ([buildMediaItem]) предпочитается, иначе Media3 стримит
-     * https-адрес. Ошибки/таймауты обрабатывает существующий путь пропуска
-     * трека (`CoordinatorEvent.TrackError`), а не отдельный цикл ожидания.
-     */
-    private suspend fun startAlarmPlaylistNow(
-        durationMinutes: Int,
-        playlistId: Long?,
-        catalogPlaylistId: String?,
-        shuffle: Boolean,
-        gain: Float,
-        preludeTriggerMs: Long
-    ): Boolean {
-        val tracks = if (catalogPlaylistId != null) {
-            loadCatalogAlarmPlaylistTracks(catalogPlaylistId)
-        } else if (playlistId != null) {
-            loadAlarmPlaylistTracks(playlistId)
-        } else {
-            emptyList()
-        }
-        val sourceLabel = catalogPlaylistId?.let { "каталога «$it»" } ?: "id=$playlistId"
-        if (tracks.isEmpty()) {
-            Log.w(
-                TAG,
-                "Будильник не запущен: плейлист $sourceLabel не найден или пуст — " +
-                    "срабатывание пропущено, состояние музыки не меняется"
-            )
-            return false
-        }
-        val queue = AlarmPlaylistQueue.build(tracks, shuffle)
-        if (queue.isEmpty()) {
-            Log.w(TAG, "Будильник не запущен: пустая очередь плейлиста $sourceLabel")
-            return false
-        }
-
-        // Свой порядок будильника: глобальный shuffle его не перестраивает.
-        clearActiveQueue()
-        consecutiveTrackFailures = 0
-        queueTracks = queue
-        queueOrder = queue.indices.toList()
-        queueIndex = 0
-        alarmQueueActive = true
-        alarmGain = VolumeCalculator.calculateAlarmMusicGain(gain)
-        // Repeat-all обеспечивает зацикливание самой очереди (advanceToNextQueueTrack).
-        exoPlayer?.repeatMode = Player.REPEAT_MODE_OFF
-
-        Log.i(
-            TAG,
-            "Будильник играет плейлист $sourceLabel: треков ${queue.size}, " +
-                "shuffle=$shuffle, gain=$alarmGain"
-        )
-        // Нарастание стартует ДО первого play: иначе первый кадр трека успел бы
-        // прозвучать на полной громкости сеанса, а затем громкость упала бы в 0.
-        startVolumeRamp()
-        dispatchCoordinatorEvent(CoordinatorEvent.UserPlay(queue.first(), isAlarm = true))
-
-        Log.i(
-            TAG,
-            "Музыка будильника (плейлист) стартовала: now=${System.currentTimeMillis()}, " +
-                "T предзвука=$preludeTriggerMs"
-        )
-        startAlarmDurationTimer(durationMinutes)
-        return true
-    }
-
-    /** Будильник с источником TRACK: поведение этапа v1 без изменений. */
-    private suspend fun startAlarmTrackNow(
-        durationMinutes: Int,
-        trackId: Long?,
-        gain: Float,
-        preludeTriggerMs: Long
-    ) {
-        // Будильник всегда играет треки библиотеки, а не очередь плейлиста.
-        clearActiveQueue()
-        consecutiveTrackFailures = 0
-        val tracks = ensureTracksAvailable()
-        val target = AlarmPlaybackSelection.resolve(trackId, tracks)
-        if (target.selectedTrackMissing) {
-            Log.w(TAG, "Выбранный трек будильника не найден, играет вся библиотека")
-        }
-
-        alarmGain = VolumeCalculator.calculateAlarmMusicGain(gain)
-        // Нарастание до первого play: первый кадр не должен звучать громче цели.
-        startVolumeRamp()
-        if (target.track != null) {
-            // Выбранный трек повторяется весь сигнал; shuffle игнорируется.
-            exoPlayer?.repeatMode = Player.REPEAT_MODE_ONE
-            dispatchCoordinatorEvent(
-                CoordinatorEvent.UserPlay(target.track, isAlarm = true)
-            )
-        } else {
-            exoPlayer?.repeatMode = Player.REPEAT_MODE_OFF
             val current = _serviceState.value.currentTrack
-            if (current != null) {
-                dispatchCoordinatorEvent(CoordinatorEvent.AlarmMusicResume)
-            } else if (playlist.isNotEmpty()) {
-                dispatchCoordinatorEvent(
-                    CoordinatorEvent.UserPlay(playlist.first(), isAlarm = true)
-                )
+            if (tracks.isEmpty() && (isPlaylist || current == null || current.uri == LIVE_GENERATOR_URI)) {
+                Log.w(TAG, "Источник сеанса пуст, запуск пропущен: $request")
+                stopIfIdle()
+                return@start
             }
+            // Во время чтения БД мог начаться микрозвук. Сохраняем исходный
+            // срок ожидания и не меняем очередь, таймер или громкость до старта.
+            if (coordinator.state is CoordinatorState.MicroSoundActive) {
+                handleAlarmStartCommand(request)
+                return@start
+            }
+            cancelChoppyPauseIfActive()
+            clearActiveQueue()
+            consecutiveTrackFailures = 0
+            alarmGain = VolumeCalculator.calculateAlarmMusicGain(request.gain)
+            if (isPlaylist) {
+                currentOrigin = when {
+                    request.catalogPlaylistId != null ->
+                        PlaybackOrigin.AuthorPlaylist(request.catalogPlaylistId)
+                    request.playlistId != null ->
+                        PlaybackOrigin.LocalPlaylist(request.playlistId)
+                    else -> PlaybackOrigin.Library
+                }
+                queueTracks = tracks
+                queueOrder = tracks.indices.toList()
+                alarmQueueActive = true
+                exoPlayer?.repeatMode = Player.REPEAT_MODE_OFF
+                startVolumeRamp()
+                dispatchCoordinatorEvent(CoordinatorEvent.UserPlay(tracks.first(), isAlarm = true))
+            } else {
+                startLibraryAlarm(request.trackId, tracks)
+            }
+            Log.i(TAG, "Старт музыки сеанса: now=${System.currentTimeMillis()}, T предзвука=$preludeTriggerMs")
+            startAlarmDurationTimer(request.durationMinutes)
         }
-
-        Log.i(
-            TAG,
-            "Музыка будильника стартовала: now=${System.currentTimeMillis()}, " +
-                "T предзвука=$preludeTriggerMs"
-        )
-
-        // Таймер длительности будильника
-        startAlarmDurationTimer(durationMinutes)
     }
 
-    /** Однократное чтение треков плейлиста для срабатывания будильника. */
-    private suspend fun loadAlarmPlaylistTracks(playlistId: Long): List<PlaylistTrackEntity> =
-        try {
-            withContext(Dispatchers.IO) {
-                VibraTunerApplication.instance.playlistRepository.getTracksOnce(playlistId)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Не удалось прочитать плейлист id=$playlistId для будильника: ${e.message}", e)
-            emptyList()
-        }
-
-    /**
-     * Треки плейлиста каталога «От автора» (будильник без копии в библиотеке):
-     * ТОЛЬКО кеш манифеста, сеть не трогается — иначе срабатывание в офлайне
-     * зависело бы от запроса манифеста. Нет кеша/плейлиста — пустой список,
-     * срабатывание пропускается с логом, музыка пользователя не меняется.
-     */
-    private suspend fun loadCatalogAlarmPlaylistTracks(
-        catalogPlaylistId: String
-    ): List<PlaylistTrackEntity> =
-        try {
-            val playlists = withContext(Dispatchers.IO) {
-                VibraTunerApplication.instance.authorManifest.loadCached()
-            }
-            val tracks = CatalogAlarmPlaylist.tracks(catalogPlaylistId, playlists)
-            if (tracks.isEmpty()) {
-                Log.w(
-                    TAG,
-                    "Плейлист каталога «$catalogPlaylistId» не найден в кеше манифеста " +
-                        "или пуст: будильник будет пропущен"
+    /** Плейлист каталога читаем только из кеша, без сетевого ожидания на старте. */
+    private suspend fun loadAlarmQueue(request: PendingAlarmStart): List<TrackEntity> =
+        withContext(Dispatchers.IO) {
+            val app = VibraTunerApplication.instance
+            val rows = when {
+                request.catalogPlaylistId != null -> CatalogAlarmPlaylist.tracks(
+                    request.catalogPlaylistId, app.authorManifest.loadCached()
                 )
+                request.playlistId != null -> app.playlistRepository.getTracksOnce(request.playlistId)
+                else -> emptyList()
             }
-            tracks
-        } catch (e: Exception) {
-            Log.e(
-                TAG,
-                "Не удалось прочитать плейлист каталога «$catalogPlaylistId»: ${e.message}",
-                e
-            )
-            emptyList()
+            AlarmPlaylistQueue.build(rows, request.shuffle)
         }
 
-    /** Пропущенный будильник не должен оставлять поднятый сервис без звука. */
-    private fun stopIdleServiceAfterSkippedAlarm() {
-        if (pendingAlarmStart != null || isAlarmStarting) return
-        if (coordinator.state is CoordinatorState.Idle &&
-            _serviceState.value.currentTrack == null
-        ) {
-            Log.i(TAG, "Будильник пропущен, звук не нужен: остановка сервиса")
-            releaseMicrosoundOutsideSession()
-            clearPlaybackNotification()
-            stopSelf()
+    private fun startLibraryAlarm(trackId: Long?, tracks: List<TrackEntity>) {
+        if (playlist.isEmpty() && tracks.isNotEmpty()) {
+            playlist = tracks
+            rebuildPlaybackOrder()
+        }
+        val target = AlarmPlaybackSelection.resolve(trackId, playlist)
+        if (target.selectedTrackMissing) {
+            Log.w(TAG, "Выбранный трек сеанса не найден, играет вся библиотека")
+        }
+        exoPlayer?.repeatMode = if (target.loopsOnlySelected) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+        startVolumeRamp()
+        val current = _serviceState.value.currentTrack
+        if (target.track == null && current != null && current.uri != LIVE_GENERATOR_URI) {
+            syncLibraryPosition(current)
+            dispatchCoordinatorEvent(CoordinatorEvent.AlarmMusicResume)
+        } else {
+            val track = target.track ?: playlist.first()
+            syncLibraryPosition(track)
+            dispatchCoordinatorEvent(CoordinatorEvent.UserPlay(track, isAlarm = true))
         }
     }
 
@@ -2049,56 +2174,19 @@ class SoundPlaybackService : Service() {
         )
         if (coordinator.state is CoordinatorState.MicroSoundActive) {
             val actions = coordinator.processEvent(CoordinatorEvent.UserStop)
+            if (!coordinator.appIsAudible.value) updateSystemVolume()
             for (action in actions) executeAction(action)
+            updateSystemVolume()
         }
-        startAlarmNow(
-            pending.durationMinutes,
-            pending.trackId,
-            pending.sourceType,
-            pending.playlistId,
-            pending.shuffle,
-            pending.gain,
-            pending.catalogPlaylistId
-        )
+        startAlarmNow(pending)
     }
 
     /** Вызывается после каждого события координатора: ждать больше нечего — стартуем будильник. */
     private fun maybeStartPendingAlarm() {
         val pending = pendingAlarmStart ?: return
         if (coordinator.state is CoordinatorState.MicroSoundActive) return
-        // Предзвук мог вернуть координатор в прерывистую паузу — снимаем её
-        cancelChoppyPauseIfActive()
         Log.i(TAG, "Микрозвук завершён: запуск будильника")
-        startAlarmNow(
-            pending.durationMinutes,
-            pending.trackId,
-            pending.sourceType,
-            pending.playlistId,
-            pending.shuffle,
-            pending.gain,
-            pending.catalogPlaylistId
-        )
-    }
-
-    /**
-     * Список треков для срабатывания будильника. При холодном старте сервиса
-     * Flow из Room может ещё не успеть заполнить playlist, поэтому читаем БД напрямую.
-     */
-    private suspend fun ensureTracksAvailable(): List<TrackEntity> {
-        if (playlist.isNotEmpty()) return playlist
-        return try {
-            val loaded = withContext(Dispatchers.IO) {
-                VibraTunerApplication.instance.database.trackDao().getAllTracks()
-            }
-            if (loaded.isNotEmpty()) {
-                playlist = loaded
-                rebuildPlaybackOrder()
-            }
-            loaded
-        } catch (e: Exception) {
-            Log.e(TAG, "Не удалось загрузить треки для будильника: ${e.message}", e)
-            emptyList()
-        }
+        startAlarmNow(pending)
     }
 
     private fun startVolumeRamp() {
@@ -2116,9 +2204,9 @@ class SoundPlaybackService : Service() {
         applyMusicGain(duckingFactor = 0f)
 
         volumeRampJob = serviceScope.launch {
-            val startTime = System.currentTimeMillis()
+            val startTime = SystemClock.elapsedRealtime()
             while (isActive && isVolumeRampActive) {
-                val elapsed = System.currentTimeMillis() - startTime
+                val elapsed = SystemClock.elapsedRealtime() - startTime
                 if (alarmGain == null) {
                     // Нарастание запускается только при старте будильника; при
                     // отсутствии цели просто применяем рассчитанное усиление.
@@ -2152,12 +2240,20 @@ class SoundPlaybackService : Service() {
     }
 
     private fun startAlarmDurationTimer(durationMinutes: Int) {
+        if (!coordinator.alarmMusicActive) return
         alarmDurationJob?.cancel()
         // Миллисекунды считаем в Long: верхняя граница 1440 минут — это
         // 86 400 000 мс, никаких переполнений Int и ограничений таймера нет.
         val durationMs = durationMinutes.coerceAtLeast(1).toLong() * 60_000L
+        val endElapsedMs = SystemClock.elapsedRealtime() + durationMs
         alarmDurationJob = serviceScope.launch {
-            delay(durationMs)
+            // Отсчёт по elapsedRealtime: не дрейфует при кратковременном сне CPU.
+            while (isActive) {
+                val remainingMs = endElapsedMs - SystemClock.elapsedRealtime()
+                if (remainingMs <= 0L) break
+                delay(remainingMs.coerceAtMost(ALARM_DURATION_CHECK_INTERVAL_MS))
+            }
+            if (!isActive) return@launch
             Log.i(TAG, "Длительность сигнала будильника ($durationMinutes мин) истекла. Остановка музыки.")
             finishAlarmOccurrence()
         }
@@ -2169,12 +2265,13 @@ class SoundPlaybackService : Service() {
      * будущие срабатывания перепланируются обычным планировщиком.
      */
     private fun finishAlarmOccurrence() {
-        cancelVolumeRamp()
-        handleStopCommand()
-        serviceScope.launch {
+        stop()
+        // stopSelf может уничтожить сервис до окончания перепланирования.
+        val app = VibraTunerApplication.instance
+        app.appScope.launch {
             try {
                 AlarmScheduler.rescheduleAll(
-                    this@SoundPlaybackService,
+                    app,
                     reason = "окончание сигнала будильника"
                 )
             } catch (e: Exception) {
@@ -2183,46 +2280,36 @@ class SoundPlaybackService : Service() {
         }
     }
 
-    private fun handlePauseCommand() = pause()
-    private fun handleTogglePlayPause() = togglePlayPause()
-    private fun handleNextCommand() = next()
-    private fun handlePreviousCommand() = previous()
-    private fun handleCyclePlaybackModeCommand() = cyclePlaybackMode()
-    private fun handleStopCommand() = stop()
-    private fun handleToggleShuffle() = toggleShuffle()
-
     private fun dispatchCoordinatorEvent(event: CoordinatorEvent) {
-        val stateBefore = coordinator.state
+        val wasAlarm = coordinator.alarmMusicActive
         val actions = coordinator.processEvent(event)
+        if (!wasAlarm && coordinator.alarmMusicActive) {
+            setSleepTimer(null)
+        } else if (wasAlarm && !coordinator.alarmMusicActive) {
+            // Сеанс завершён или пользователь перешёл на ручное управление.
+            alarmDurationJob?.cancel()
+            alarmDurationJob = null
+            clearAlarmMode()
+            cancelVolumeRamp()
+        }
+        if (!coordinator.appIsAudible.value) {
+            // Возвращаем системную громкость до паузы/остановки плеера,
+            // пока аудиофокус и AudioTrack ещё активны.
+            updateSystemVolume()
+        }
         for (action in actions) {
             executeAction(action)
         }
-        // Микрозвук прервал окно тишины: окно отменено координатором, поэтому
-        // автомат начинает цикл заново. Иначе остаток окна отсчитывался бы уже
-        // после возврата музыки и откладывал следующий цикл.
-        if (stateBefore is CoordinatorState.ChoppyPauseActive &&
-            event is CoordinatorEvent.TriggerMicroSound
-        ) {
-            choppyStateMachine.processEvent(ChoppyEvent.PlaybackStopped)
-        }
-        // Пользователь вернул звук, пока автомат ещё считал окно тишины (кнопка
-        // «Играть» в уведомлении, мини-плеер, MediaSession). Координатор окно уже
-        // закрыл, поэтому цикл начинается заново с интервала X — как после
-        // обычного возобновления, без «остатка» паузы.
-        if (event is CoordinatorEvent.UserResume &&
-            choppyStateMachine.state is ChoppyState.InChoppyPause &&
-            coordinator.state !is CoordinatorState.ChoppyPauseActive
-        ) {
-            choppyStateMachine.processEvent(ChoppyEvent.PlaybackStopped)
-            choppyStateMachine.processEvent(ChoppyEvent.PlaybackStarted)
-        }
+        updateSystemVolume()
         // Завершился закреплённый микрозвук — можно стартовать ждавший будильник
         maybeStartPendingAlarm()
+        updateBackgroundTickers()
     }
 
     private fun executeAction(action: CoordinatorAction) {
         when (action) {
             is CoordinatorAction.StartMusicPlayback -> {
+                updateSystemVolume()
                 startPlayingTrack(action.track)
             }
             is CoordinatorAction.PreparePausedMusic -> {
@@ -2238,10 +2325,14 @@ class SoundPlaybackService : Service() {
                 savePlaybackSession()
             }
             is CoordinatorAction.ResumeMusicPlayback -> {
+                if (coordinator.alarmMusicActive && !bluetooth.allowsStart()) {
+                    stopDisconnectedSchedule()
+                    return
+                }
                 // Пользователь/будильник запустил звук: дальше ошибки идут
                 // обычным путём координатора (пропуск трека с логом).
-                restoredPausedTrackPendingPlay = false
                 endChoppySilentWindow("возобновление музыки")
+                updateSystemVolume()
                 exoPlayer?.play()
                 updateServiceState(isPlaying = true)
             }
@@ -2267,6 +2358,8 @@ class SoundPlaybackService : Service() {
                 }
             }
             is CoordinatorAction.StopMusicPlayback -> {
+                setSleepTimer(null)
+                clearActiveQueue()
                 exoPlayer?.stop()
                 endChoppySilentWindow("остановка музыки")
                 updateServiceState(isPlaying = false, track = null)
@@ -2287,9 +2380,6 @@ class SoundPlaybackService : Service() {
                 } else {
                     Log.i(TAG, action.message)
                 }
-            }
-            is CoordinatorAction.StartChoppyPauseTimer -> {
-                // Таймер отслеживается в ChoppyStateMachine
             }
             is CoordinatorAction.MuteMusicForSilentWindow -> {
                 if (exoPlayer?.playWhenReady != true) {
@@ -2316,6 +2406,11 @@ class SoundPlaybackService : Service() {
                 endChoppySilentWindow("снятие окна тишины")
             }
             is CoordinatorAction.PlayMicroSoundTrack -> {
+                // В очереди звук мог дождаться уже отключённой колонки.
+                if (!bluetooth.allowsStart()) {
+                    stopDisconnectedSchedule()
+                    return
+                }
                 // ЕДИНСТВЕННАЯ точка разрешения источника микрозвука: `builtin:<id>`
                 // превращается в android.resource URI встроенного каталога, свой файл
                 // остаётся прежним content:// URI. Второго пути воспроизведения нет.
@@ -2332,15 +2427,14 @@ class SoundPlaybackService : Service() {
                         )
                     )
                     refreshAlarmSequenceState()
-                    checkStopAfterMicrosound()
+                    stopIfIdle()
                     return
                 }
                 try {
-                    val player = microsoundPlayer ?: return
+                    val player = checkNotNull(getOrCreateMicrosoundPlayer())
                     player.stop()
-                    // Усиление микрозвука относительно громкости сеанса —
-                    // только через единую композицию; эквалайзер сюда не входит.
-                    player.volume = microsoundVolume(action.gain)
+                    updateSystemVolume()
+                    player.volume = VolumeCalculator.scheduledPlayerGain(action.gain, equalizerSettings)
                     player.setMediaItem(MediaItem.fromUri(mediaUri))
                     player.prepare()
                     player.play()
@@ -2348,7 +2442,7 @@ class SoundPlaybackService : Service() {
                     Log.e(TAG, "Ошибка воспроизведения микрозвука ${action.uri}: ${e.message}", e)
                     dispatchCoordinatorEvent(CoordinatorEvent.MicroSoundError(e))
                     refreshAlarmSequenceState()
-                    checkStopAfterMicrosound()
+                    stopIfIdle()
                 }
             }
             is CoordinatorAction.StopMicroSoundTrack -> {
@@ -2363,7 +2457,7 @@ class SoundPlaybackService : Service() {
                 finishAlarmOccurrence()
             }
             is CoordinatorAction.StartTrackPreview -> {
-                startTrackPreview(action.track)
+                startTrackPreview(action.track, action.isMicrosound)
             }
             is CoordinatorAction.StopTrackPreview -> {
                 stopTrackPreview()
@@ -2378,7 +2472,7 @@ class SoundPlaybackService : Service() {
      * сервис: координатор получает [CoordinatorEvent.PreviewError] и возвращается
      * в покой.
      */
-    private fun startTrackPreview(track: TrackEntity) {
+    private fun startTrackPreview(track: TrackEntity, isMicrosound: Boolean) {
         val player = exoPlayer
         if (player == null) {
             // Плеера нет (ошибка инициализации): не оставляем окно в состоянии
@@ -2390,7 +2484,9 @@ class SoundPlaybackService : Service() {
         try {
             // Предыдущее предпрослушивание не смешивается с новым.
             player.stop()
-            player.setMediaItem(buildMediaItem(track))
+            trackEcho.isMicrosoundPreview = isMicrosound
+            equalizerEngine?.setBypassed(isMicrosound)
+            player.setTrackSource(track)
             player.prepare()
             applyCalculatedGain()
             player.play()
@@ -2408,6 +2504,8 @@ class SoundPlaybackService : Service() {
      */
     private fun stopTrackPreview() {
         try {
+            trackEcho.isMicrosoundPreview = false
+            equalizerEngine?.setBypassed(false)
             exoPlayer?.stop()
         } catch (e: Exception) {
             Log.w(TAG, "Не удалось остановить предпрослушивание: ${e.message}")
@@ -2415,13 +2513,18 @@ class SoundPlaybackService : Service() {
     }
 
     private fun startPlayingTrack(track: TrackEntity, fromHistory: Boolean = false) {
-        restoredPausedTrackPendingPlay = false
+        if (coordinator.alarmMusicActive && !bluetooth.allowsStart()) {
+            stopDisconnectedSchedule()
+            return
+        }
         try {
             val player = exoPlayer ?: return
             // Смена трека закрывает окно тишины: запомненная позиция относится
             // к прошлому элементу, а усиление не имеет права остаться нулевым.
             endChoppySilentWindow("смена трека")
-            player.setMediaItem(buildMediaItem(track))
+            trackEcho.isMicrosoundPreview = false
+            equalizerEngine?.setBypassed(false)
+            player.setTrackSource(track)
             player.prepare()
             applyCalculatedGain()
             player.play()
@@ -2449,34 +2552,11 @@ class SoundPlaybackService : Service() {
      * координатора (пропуск с логом), музыка не остаётся на паузе навсегда.
      */
     private fun playPreviousTrack(track: TrackEntity) {
-        try {
-            if (queueTracks.isNotEmpty()) {
-                val queueTrackIndex = queueTracks.indexOfFirst { it.uri == track.uri }
-                if (queueTrackIndex >= 0) {
-                    val positionInOrder = queueOrder.indexOf(queueTrackIndex)
-                    if (positionInOrder >= 0) {
-                        queueIndex = positionInOrder
-                    }
-                } else {
-                    // Трек из другой очереди: продолжаем как обычный выбор трека.
-                    clearActiveQueue()
-                }
-            }
-            if (queueTracks.isEmpty() && playlist.isNotEmpty()) {
-                val playlistIndex = playlist.indexOfFirst { it.uri == track.uri }
-                if (playlistIndex >= 0) {
-                    if (playbackOrder.isEmpty() || playbackOrder.size != playlist.size) {
-                        rebuildPlaybackOrder()
-                    }
-                    val positionInOrder = playbackOrder.indexOf(playlistIndex)
-                    if (positionInOrder >= 0) {
-                        currentOrderIndex = positionInOrder
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Не удалось синхронизировать порядок для «Предыдущего»: ${e.message}")
+        if (queueTracks.isNotEmpty()) {
+            val position = TrackQueueSelector.positionInOrder(queueTracks, queueOrder, track.uri)
+            if (position == null) clearActiveQueue() else queueIndex = position
         }
+        if (queueTracks.isEmpty()) syncLibraryPosition(track)
         startPlayingTrack(track, fromHistory = true)
     }
 
@@ -2490,7 +2570,7 @@ class SoundPlaybackService : Service() {
         if (stored.isBlank()) return null
         if (!BuiltinMicrosoundCatalog.hasBuiltinPrefix(stored)) {
             return try {
-                Uri.parse(stored)
+                stored.toUri()
             } catch (e: Exception) {
                 Log.e(TAG, "Некорректный URI микрозвука '$stored': ${e.message}", e)
                 null
@@ -2500,7 +2580,27 @@ class SoundPlaybackService : Service() {
         if (resourceUri == null) {
             Log.w(TAG, "Встроенный микрозвук не найден в каталоге: '$stored'")
         }
-        return resourceUri?.let { Uri.parse(it) }
+        return resourceUri?.toUri()
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun ExoPlayer.setTrackSource(track: TrackEntity) {
+        val item = buildMediaItem(track)
+        if (track.uri == LIVE_GENERATOR_URI) {
+            val settings = VibraTunerApplication.instance.generatorSettings
+            setMediaSource(GeneratorMediaSource(item) { settings.value })
+        } else {
+            val generatedSettings = if (GeneratedTrack.isSyntheticUri(track.uri)) {
+                GeneratedTrack.settings(track.uri)
+            } else {
+                null
+            }
+            if (generatedSettings != null) {
+                setMediaSource(GeneratorMediaSource(item, generatedSettings))
+            } else {
+                setMediaItem(item)
+            }
+        }
     }
 
     @OptIn(UnstableApi::class)
@@ -2514,7 +2614,7 @@ class SoundPlaybackService : Service() {
         // Download/VibraTuner (content://) или устаревший приватный файл.
         // Иначе — из сети. Выбор источника только здесь, второго пути нет.
         val localUri = downloadedUri(track.uri)
-        val mediaUri = localUri ?: Uri.parse(track.uri)
+        val mediaUri = localUri ?: track.uri.toUri()
         return MediaItem.Builder()
             .setUri(mediaUri)
             .setMediaMetadata(metadataBuilder.build())
@@ -2540,25 +2640,26 @@ class SoundPlaybackService : Service() {
         try {
             val player = exoPlayer ?: return
             endChoppySilentWindow("подготовка трека на паузе")
-            player.setMediaItem(buildMediaItem(track))
+            trackEcho.isMicrosoundPreview = false
+            equalizerEngine?.setBypassed(false)
+            player.playWhenReady = false
+            player.setTrackSource(track)
             player.prepare()
-            if (positionMs > 0L) {
+            if (positionMs > 0L && track.uri != LIVE_GENERATOR_URI &&
+                !(track.durationMs == 0L && GeneratedTrack.isSyntheticUri(track.uri))) {
                 player.seekTo(positionMs)
             }
-            player.playWhenReady = false
             updateServiceState(isPlaying = false, track = track)
             applyCalculatedGain()
             // Синхронизируем позицию восстановленного трека с библиотечным
             // порядком, чтобы «Следующий» продолжил именно с него.
             rebuildPlaybackOrder()
-            restoredPausedTrackPendingPlay = true
             Log.i(
                 TAG,
                 "Восстановлена сессия (пауза): «${track.title}», позиция ${positionMs} мс"
             )
         } catch (e: Exception) {
             Log.e(TAG, "Не удалось подготовить восстановленный трек: ${e.message}", e)
-            clearPlaybackSession()
             // Не оставляем координатор в паузе, указывающей на битый элемент.
             dispatchCoordinatorEvent(CoordinatorEvent.UserStop)
         }
@@ -2567,15 +2668,18 @@ class SoundPlaybackService : Service() {
     private fun advanceToNextTrack() {
         // Все треки источника недоступны: не зацикливаемся, тишина и чистый лог.
         val sourceSize = currentSourceSize()
-        if (sourceSize > 0 && consecutiveTrackFailures >= sourceSize) {
+        if (sourceSize == 0) {
+            Log.i(TAG, "В очереди и библиотеке не осталось треков, воспроизведение остановлено")
+            stop()
+            return
+        }
+        if (consecutiveTrackFailures >= sourceSize) {
             Log.w(
                 TAG,
                 "Все треки источника недоступны ($consecutiveTrackFailures ошибок из $sourceSize): " +
                     "воспроизведение остановлено"
             )
-            consecutiveTrackFailures = 0
-            clearActiveQueue()
-            handleStopCommand()
+            stop()
             return
         }
 
@@ -2583,8 +2687,6 @@ class SoundPlaybackService : Service() {
             advanceToNextQueueTrack()
             return
         }
-
-        if (playlist.isEmpty()) return
 
         // SHUFFLE (этап 3): следующий трек выбирается случайно из библиотеки,
         // без немедленного повтора текущего. Порядок остаётся прежним для
@@ -2640,7 +2742,7 @@ class SoundPlaybackService : Service() {
         }
         if (queueOrder.isEmpty()) {
             clearActiveQueue()
-            handleStopCommand()
+            stop()
             return
         }
         // SHUFFLE (этап 3): случайный трек очереди без немедленного повтора.
@@ -2658,7 +2760,7 @@ class SoundPlaybackService : Service() {
         if (nextTrack == null) {
             Log.w(TAG, "Трек очереди не найден: воспроизведение остановлено")
             clearActiveQueue()
-            handleStopCommand()
+            stop()
             return
         }
         startPlayingTrack(nextTrack)
@@ -2690,7 +2792,7 @@ class SoundPlaybackService : Service() {
      * Воспроизведение не запускается и аудиофокус не запрашивается.
      */
     private fun restoreSavedSession() {
-        serviceScope.launch {
+        restoreSessionJob = serviceScope.launch {
             try {
                 val app = VibraTunerApplication.instance
                 val session = app.preferencesDataStore.lastPlaybackSessionFlow.first()
@@ -2721,12 +2823,15 @@ class SoundPlaybackService : Service() {
                     Log.i(TAG, "Сессия не восстановлена: сервис уже занят другим звуком")
                     return@launch
                 }
+                currentOrigin = PlaybackOrigin.Library
                 dispatchCoordinatorEvent(
                     CoordinatorEvent.RestoreSession(
                         track = track,
                         positionMs = session.positionMs
                     )
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Не удалось восстановить последнюю сессию: ${e.message}")
             }
@@ -2734,11 +2839,12 @@ class SoundPlaybackService : Service() {
     }
 
     /** Позиция сохраняется примерно раз в 5 секунд, пока музыка реально играет. */
-    private fun startSessionAutoSave() {
-        serviceScope.launch {
-            while (isActive) {
+    private fun ensureSessionAutoSaveRunning() {
+        if (sessionAutoSaveJob?.isActive == true) return
+        sessionAutoSaveJob = serviceScope.launch {
+            while (isActive && needsSessionAutoSave()) {
                 delay(SESSION_SAVE_INTERVAL_MS)
-                if (exoPlayer?.playWhenReady == true) {
+                if (needsSessionAutoSave()) {
                     savePlaybackSession()
                 }
             }
@@ -2771,7 +2877,7 @@ class SoundPlaybackService : Service() {
 
     /** Очистка сессии (трек удалён/недоступен или пользователь остановил музыку). */
     private fun clearPlaybackSession() {
-        serviceScope.launch {
+        clearSessionJob = serviceScope.launch {
             try {
                 VibraTunerApplication.instance.preferencesDataStore.clearLastPlaybackSession()
             } catch (e: Exception) {
@@ -2783,7 +2889,7 @@ class SoundPlaybackService : Service() {
     /** Проверка, что сохранённый локальный файл ещё открывается. */
     private suspend fun canOpenTrack(track: TrackEntity): Boolean = withContext(Dispatchers.IO) {
         try {
-            val uri = Uri.parse(track.uri)
+            val uri = track.uri.toUri()
             val isLocalFile = uri.scheme.equals("content", ignoreCase = true) ||
                 uri.scheme.equals("file", ignoreCase = true)
             if (!isLocalFile) {
@@ -2800,14 +2906,20 @@ class SoundPlaybackService : Service() {
     }
 
     private fun updateServiceState(
-        isPlaying: Boolean = exoPlayer?.playWhenReady == true,
-        track: TrackEntity? = _serviceState.value.currentTrack,
-        shuffle: Boolean = shuffleEnabled
+        isPlaying: Boolean,
+        track: TrackEntity? = _serviceState.value.currentTrack
     ) {
+        val effectiveOrigin = when {
+            track == null -> PlaybackOrigin.Library
+            track.uri == LIVE_GENERATOR_URI -> PlaybackOrigin.Generator
+            else -> currentOrigin
+        }
         _serviceState.value = PlaybackServiceState(
             isPlaying = isPlaying,
             currentTrack = track,
-            shuffleEnabled = shuffle
+            alarmMusicActive = coordinator.alarmMusicActive,
+            sleepTimer = _serviceState.value.sleepTimer,
+            playbackOrigin = effectiveOrigin
         )
         // Уведомление здесь НЕ обновляется: единственный источник — notificationState
         // координатора. Иначе усиление/нарастание громкости обновляли бы уведомление
@@ -2831,17 +2943,29 @@ class SoundPlaybackService : Service() {
         // Part 2: сохраняем позицию до освобождения плеера (пауза или игра).
         // Возвращённый Job нужен ниже: отмена serviceScope должна произойти
         // ПОСЛЕ завершения этого сохранения (правило: сессия сохраняется в onDestroy).
-        val sessionSaveJob = savePlaybackSession()
+        val sessionSaveJob = savePlaybackSession() ?: clearSessionJob
         isDestroying = true
+        startLoader.cancel()
+        restoreSessionJob?.cancel()
+        releaseMicrosoundOutsideSession()
         // Часть 3: сервис завершается — системная громкость возвращается
         // немедленно. Scope контроллера независим от serviceScope, поэтому
-        // запись очищенного резерва успевает завершиться.
-        systemVolumeController?.restoreImmediately()
+        // запись очищенного резерва успевает завершиться, после чего scope
+        // закрывается.
+        val volumeController = systemVolumeController
+        val volumeScope = systemVolumeControllerScope
         systemVolumeController = null
+        systemVolumeControllerScope = null
+        volumeController?.restoreImmediately()
+        volumeScope?.launch {
+            volumeController?.awaitIdle()
+            volumeScope.cancel()
+        }
         // Усиление окна тишины не переживает сервис: флаг снимается до
         // освобождения плеера (сам звук уже не важен, важно состояние).
         choppySilentWindow.end()
         choppyTickerJob?.cancel()
+        sessionAutoSaveJob?.cancel()
         playbackNotificationJob?.cancel()
         volumeRampJob?.cancel()
         alarmDurationJob?.cancel()
@@ -2900,6 +3024,9 @@ class SoundPlaybackService : Service() {
         @Volatile
         private var instance: SoundPlaybackService? = null
 
+        internal fun hasLiveVolumeController(): Boolean =
+            instance?.systemVolumeController != null
+
         /**
          * Действие пользователя из единого уведомления (play/pause, «Остановить»,
          * смахивание). Сервис НИКОГДА не запускается из уведомления: если он не
@@ -2936,14 +3063,13 @@ class SoundPlaybackService : Service() {
         }
 
         const val ACTION_PLAY = "com.personal.vibratuner.action.PLAY"
+        const val ACTION_PLAY_GENERATOR = "com.personal.vibratuner.action.PLAY_GENERATOR"
         const val ACTION_ALARM_START = "com.personal.vibratuner.action.ALARM_START"
         const val ACTION_PLAY_MICROSOUND = "com.personal.vibratuner.action.PLAY_MICROSOUND"
         const val ACTION_PAUSE = "com.personal.vibratuner.action.PAUSE"
-        const val ACTION_TOGGLE_PLAY_PAUSE = "com.personal.vibratuner.action.TOGGLE_PLAY_PAUSE"
         const val ACTION_NEXT = "com.personal.vibratuner.action.NEXT"
         const val ACTION_PREVIOUS = "com.personal.vibratuner.action.PREVIOUS"
         const val ACTION_CYCLE_PLAYBACK_MODE = "com.personal.vibratuner.action.CYCLE_PLAYBACK_MODE"
-        const val ACTION_STOP = "com.personal.vibratuner.action.STOP"
         const val ACTION_SHUFFLE_TOGGLE = "com.personal.vibratuner.action.SHUFFLE_TOGGLE"
         /** Старт Foreground-сервиса для очереди плейлиста; саму очередь отдаёт UI через binder. */
         const val ACTION_PLAY_QUEUE = "com.personal.vibratuner.action.PLAY_QUEUE"
@@ -2956,7 +3082,6 @@ class SoundPlaybackService : Service() {
         const val EXTRA_ALARM_PLAYLIST_ID = "extra_alarm_playlist_id"
         const val EXTRA_ALARM_CATALOG_PLAYLIST_ID = "extra_alarm_catalog_playlist_id"
         const val EXTRA_ALARM_SHUFFLE = "extra_alarm_shuffle"
-        const val EXTRA_MICROSOUND_ID = "extra_microsound_id"
         const val EXTRA_MICROSOUND_URI = "extra_microsound_uri"
         const val EXTRA_MICROSOUND_GAIN = "extra_microsound_gain"
         const val EXTRA_MICROSOUND_NAME = "extra_microsound_name"
@@ -2977,6 +3102,13 @@ class SoundPlaybackService : Service() {
 
         /** Запас поверх полной длительности «Включения колонки» + 10 с для watchdog. */
         const val SPEAKER_ON_SEQUENCE_GRACE_MS = 30_000L
+
+        /** Шаг проверки срока длительности сеанса по elapsedRealtime. */
+        private const val ALARM_DURATION_CHECK_INTERVAL_MS = 30_000L
+
+        /** Тег и запас таймаута кратковременного WakeLock на время 10-секундной паузы. */
+        private const val SPEAKER_ON_WAKELOCK_TAG = "VibraTuner:SpeakerOnPause"
+        private const val SPEAKER_ON_WAKELOCK_MARGIN_MS = 15_000L
 
         /** Отмена последовательности «Включение колонки» для удалённого/выключенного будильника. */
         fun cancelAlarmSequence(alarmId: Long) {
@@ -3013,6 +3145,10 @@ class SoundPlaybackService : Service() {
             service.onDownloadedFilesDeleted(trackUris)
         }
 
+        fun refreshNotification() {
+            instance?.refreshPlaybackNotification()
+        }
+
         fun startServiceIntent(context: Context, action: String = ACTION_PLAY, trackId: Long = -1L): Intent {
             return Intent(context, SoundPlaybackService::class.java).apply {
                 this.action = action
@@ -3024,7 +3160,6 @@ class SoundPlaybackService : Service() {
 
         fun startAlarmIntent(
             context: Context,
-            alarmId: Long,
             durationMinutes: Int,
             trackId: Long? = null,
             gain: Float = AlarmEntity.DEFAULT_GAIN,
@@ -3042,20 +3177,17 @@ class SoundPlaybackService : Service() {
                 putExtra(EXTRA_ALARM_PLAYLIST_ID, playlistId ?: -1L)
                 putExtra(EXTRA_ALARM_CATALOG_PLAYLIST_ID, catalogPlaylistId)
                 putExtra(EXTRA_ALARM_SHUFFLE, shuffle)
-                putExtra(EXTRA_TRACK_ID, -1L)
             }
         }
 
         fun startMicrosoundIntent(
             context: Context,
-            microsoundId: Long,
             uri: String,
             gain: Float,
             name: String? = null
         ): Intent {
             return Intent(context, SoundPlaybackService::class.java).apply {
                 this.action = ACTION_PLAY_MICROSOUND
-                putExtra(EXTRA_MICROSOUND_ID, microsoundId)
                 putExtra(EXTRA_MICROSOUND_URI, uri)
                 putExtra(EXTRA_MICROSOUND_GAIN, gain)
                 if (!name.isNullOrBlank()) {

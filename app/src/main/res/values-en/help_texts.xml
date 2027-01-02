@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="help_microsounds_title">What are microsounds?</string>
+    <string name="help_microsounds_body">These are short repeating sounds instead of long recordings filled with noise and silence.\n\nPick any sound as a microsound (usually short and loud), set the active hours you want and the repeat interval. For example, footsteps or a thud, notification sounds, a hum, or a bass hit.\n\nMicrosounds should play regularly throughout the day, intruding into the noisoids\' personal space every day without drowning either them or you in prolonged noise. For some types of people, it\'s not the amount of noise that matters, it\'s how often it hits.\n\nMicrosounds get more effective over time — the main thing is to keep them running regularly and not too often (set them up and don\'t turn them off).</string>
+
+    <!-- Links -->
+    <string name="help_link_telegram_label">Message on Telegram</string>
+    <string name="help_link_website_label">VibraTuner website</string>
+    <string name="help_link_github_label">GitHub</string>
+
+    <!-- First launch -->
+    <string name="help_welcome_title">How VibraTuner works</string>
+    <string name="help_welcome_body">If you have to remind your neighbors about silence, starting sounds manually every time gets exhausting. Pick a track or playlist, set the time and duration of sessions. After that, the app turns the sound on and off by itself on schedule.\n\nIt\'s most convenient when this app is installed on a second phone that stays at home all the time. Then the schedule runs completely without you — set it up once and forget about it.\n\nEven if you don\'t have a second phone, the app should still make re-educating them more effective. On your main phone, you can set sessions to trigger only when connected to your vibration speaker.\n\nWe\'re still testing the app. If you spot a bug or want to suggest an improvement, message us on Telegram.</string>
+
+    <string name="help_terms_title">A few formalities</string>
+    <string name="help_terms_body">You decide when and how to use the app, and you are responsible for the consequences. The developer is not liable for any direct or indirect damage, including harm to health, sleep disorders, property damage, conflicts with neighbors, and fines.\n\nThis is a test version. The app is provided \"as is\", without warranties.\n\nVibraTuner is free and open-source. There are no ads or analytics in the app.</string>
+
+    <!-- About section in Settings -->
+    <string name="help_about_title">About</string>
+    <string name="help_about_test_warning">The app is in testing: bugs are possible, and some features may not work as intended. If something goes wrong, report it.</string>
+    <string name="help_about_version_format">Version: %1$s</string>
+
+    <!-- Help topics -->
+    <string name="help_speaker_power_title">Speaker power-on sound</string>
+    <string name="help_speaker_power_body">Used to condition a reflex in noisoids. The sound plays automatically before every scheduled start: first the speaker power-on sound plays, and 10 seconds later the scheduled music kicks in. Does not apply to manual playback or microsounds.\n\nRecommended volume is 80–100%, and pick a sound that resembles an actual speaker turning on (not noise, a short sharp chime!)\n\nHere\'s the idea:\nOver time, noisoids will start associating the \"speaker power-on sound\" with your music. And every time they hear your speaker power on, they will expect your music. That drives them into anxiety.\n\nAnd the \"fake speaker power-on\" feature pushes the effect even further.</string>
+
+    <string name="help_fake_speaker_title">Fake speaker power-on</string>
+    <string name="help_fake_speaker_body">Built to work together with the speaker power-on sound. While the first one builds a simple association between your speaker turning on and the music that follows, fake speaker power-on breaks that association.\n\nAll that plays is a 1–3 second sharp power-on sound… and then silence. The music never starts, yet that alone can be enough to wreck a noisoid\'s peace of mind, because the association is already wired in. Recommended interval for fake speaker power-on is 2–3 times a day (for example, 400–700 minutes).</string>
+
+    <string name="help_intermittent_music_title">Intermittent music</string>
+    <string name="help_intermittent_music_body">Imagine someone constantly turning music on and off — every time they turn it on, it triggers you harder than if their music was playing continuously.\n\nConstant music is tiring, but people adapt to it. Intermittent music gives false hope of silence and takes it back a few minutes later. Two hours of intermittent music wear people down harder than two hours of continuous music. It wrecks any attempt to focus or fall asleep.\n\nFor example, you can set 10 minutes of music and 15 of silence, or 5 of music and 20 of silence — whatever you want.</string>
+</resources>

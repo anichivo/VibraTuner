@@ -16,6 +16,7 @@ import com.personal.vibratuner.audio.coordinator.NotificationButton
 import com.personal.vibratuner.audio.coordinator.NotificationPauseReason
 import com.personal.vibratuner.audio.coordinator.PlaybackMode
 import com.personal.vibratuner.audio.coordinator.PlaybackNotificationState
+import com.personal.vibratuner.core.i18n.AppLocale
 import com.personal.vibratuner.receiver.PlaybackNotificationReceiver
 
 /**
@@ -66,9 +67,10 @@ object PlaybackNotification {
      * отсутствии содержимого уведомление не строится, а удаляется.
      */
     fun build(context: Context, state: PlaybackNotificationState): Notification {
+        val localized = AppLocale.localizedContext(context)
         val builder = baseBuilder(context)
-            .setContentTitle(title(context, state))
-            .setContentText(text(context, state))
+            .setContentTitle(title(localized, state))
+            .setContentText(text(localized, state))
             .setContentIntent(contentIntent(context))
             .setDeleteIntent(
                 soundActionPendingIntent(context, state, ACTION_DISMISSED, REQUEST_DISMISS)
@@ -92,7 +94,7 @@ object PlaybackNotification {
             when (button) {
                 NotificationButton.PLAY_PAUSE -> builder.addAction(
                     0,
-                    context.getString(
+                    localized.getString(
                         if (state.isPlaying) {
                             R.string.notification_action_pause
                         } else {
@@ -108,7 +110,7 @@ object PlaybackNotification {
                 )
                 NotificationButton.STOP -> builder.addAction(
                     0,
-                    context.getString(R.string.notification_action_stop),
+                    localized.getString(R.string.notification_action_stop),
                     soundActionPendingIntent(
                         context,
                         state,
@@ -128,8 +130,9 @@ object PlaybackNotification {
      * же вызове `onStartCommand`, если звук не начался.
      */
     fun buildPlaceholder(context: Context): Notification {
+        val localized = AppLocale.localizedContext(context)
         return baseBuilder(context)
-            .setContentTitle(context.getString(R.string.app_name))
+            .setContentTitle(localized.getString(R.string.app_name))
             .build()
     }
 

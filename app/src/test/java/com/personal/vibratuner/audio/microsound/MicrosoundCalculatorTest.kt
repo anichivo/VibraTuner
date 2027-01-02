@@ -49,4 +49,14 @@ class MicrosoundCalculatorTest {
         )
         assertEquals(now + 45 * 60_000L, trigger)
     }
+
+    @Test
+    fun randomInterval_handlesIntMaxValueWithoutOverflow() {
+        val interval = MicrosoundCalculator.calculateRandomIntervalMinutes(
+            minMinutes = Int.MAX_VALUE - 5,
+            maxMinutes = Int.MAX_VALUE,
+            random = Random(42)
+        )
+        assertTrue(interval in (Int.MAX_VALUE - 5)..Int.MAX_VALUE)
+    }
 }

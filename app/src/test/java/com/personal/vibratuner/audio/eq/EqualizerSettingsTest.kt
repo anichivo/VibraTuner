@@ -4,6 +4,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class EqualizerSettingsTest {
+    @Test
+    fun echoDefaultsToOffAndSanitizesDelay() {
+        assertEquals(0, EqualizerSettings(enabled = true).activeEchoDelayMs)
+        assertEquals(0, EqualizerSettings.DEFAULT.echoDelayMs)
+        assertEquals(0, EqualizerSettings.sanitize(echoDelayMs = -1).echoDelayMs)
+        assertEquals(1000, EqualizerSettings.sanitize(EqualizerSettings(echoDelayMs = 5000)).echoDelayMs)
+    }
+
 
     @Test
     fun sanitize_returnsDefaults() {
@@ -13,7 +21,6 @@ class EqualizerSettingsTest {
         assertEquals(0, s.treblePercent)
         assertEquals(0, s.overboostPercent)
         assertEquals(1.0f, s.speed, 0.001f)
-        assertEquals(false, s.boostSystemVolume)
     }
 
     @Test
@@ -52,8 +59,7 @@ class EqualizerSettingsTest {
             bassPercent = -3,
             treblePercent = 250,
             overboostPercent = 999,
-            speed = Float.NaN,
-            boostSystemVolume = false
+            speed = Float.NaN
         )
         val s = EqualizerSettings.sanitize(raw)
         assertEquals(true, s.enabled)
@@ -61,6 +67,5 @@ class EqualizerSettingsTest {
         assertEquals(100, s.treblePercent)
         assertEquals(500, s.overboostPercent)
         assertEquals(1.0f, s.speed, 0.001f)
-        assertEquals(false, s.boostSystemVolume)
     }
 }

@@ -42,6 +42,27 @@ class ChoppyMusicStateMachineTest {
     // --- 2. Таймер тикает ТОЛЬКО во время воспроизведения ---
 
     @Test
+    fun enablingDuringTrackStartsIntervalWithoutAnotherPlayerEvent() {
+        val machine = ChoppyStateMachine()
+        machine.processEvent(ChoppyEvent.PlaybackStarted)
+        machine.processEvent(ChoppyEvent.Configure(true, 5_000L, 3_000L, musicPlaying = true))
+        machine.processEvent(ChoppyEvent.TimeTick(2_000L))
+        machine.processEvent(ChoppyEvent.Configure(true, 5_000L, 4_000L, musicPlaying = true))
+        assertEquals(
+            listOf(ChoppyAction.TriggerPause(4_000L)),
+            machine.processEvent(ChoppyEvent.TimeTick(3_000L))
+        )
+    }
+
+    @Test
+    fun enablingWhilePausedWaitsForPlayback() {
+        val machine = ChoppyStateMachine()
+        machine.processEvent(ChoppyEvent.Configure(true, 5_000L, 3_000L, musicPlaying = false))
+        assertTrue(machine.processEvent(ChoppyEvent.TimeTick(10_000L)).isEmpty())
+        assertEquals(ChoppyState.PausedByUser(0L), machine.state)
+    }
+
+    @Test
     fun timer_runsOnlyDuringActivePlayback() {
         val playMs = 60_000L
         val pauseMs = 10_000L
@@ -266,8 +287,6 @@ class ChoppyMusicStateMachineTest {
         val microState = coordinator.state as CoordinatorState.MicroSoundActive
         assertEquals(testTrack, microState.savedTrack)
         assertTrue("После микрозвука музыка должна снова звучать", microState.resumeMusicAfter)
-        assertFalse("Окно тишины отменено, остаток не переносится", microState.wasInChoppyPause)
-        assertEquals(0L, microState.choppyPauseRemainingMs)
         assertTrue(
             "Перед микрозвуком музыка ставится на паузу",
             microActions.any { it is CoordinatorAction.PauseMusicPlayback }

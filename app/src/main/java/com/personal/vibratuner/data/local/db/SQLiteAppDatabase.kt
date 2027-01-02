@@ -6,13 +6,17 @@ import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.util.Log
+import androidx.core.database.sqlite.transaction
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -28,7 +32,15 @@ import kotlinx.coroutines.withContext
 class SQLiteAppDatabase(context: Context) : AppDatabase() {
 
     private val dbHelper = DatabaseHelper(context)
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val scopeErrorHandler = CoroutineExceptionHandler { _, error ->
+        Log.e("SQLiteAppDatabase", "Непредвиденная ошибка фоновой операции БД", error)
+    }
+
+    // Чтение и публикация снимка в refresh() идут последовательно. Иначе
+    // долгий старый запрос может затереть в StateFlow уже обновлённый список.
+    private val scope = CoroutineScope(
+        Dispatchers.IO.limitedParallelism(1) + SupervisorJob() + scopeErrorHandler
+    )
 
     private val alarmDaoImpl = SQLiteAlarmDao(dbHelper, scope)
     private val playlistDaoImpl = SQLitePlaylistDao(dbHelper, scope)
@@ -46,6 +58,11 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
 
     private class DatabaseHelper(context: Context) :
         SQLiteOpenHelper(context, "vibra_tuner.db", null, AppDatabaseMigrations.VERSION) {
+
+        init {
+            // WAL снимает взаимную блокировку читателей и писателей на фоновом импорте и UI.
+            setWriteAheadLoggingEnabled(true)
+        }
 
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL(
@@ -119,7 +136,7 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
         private val scope: CoroutineScope,
         private val onTrackReferencesCleared: () -> Unit
     ) : TrackDao {
-        private val _flow = MutableStateFlow<List<TrackEntity>>(emptyList())
+        private val _flow = MutableStateFlow<List<TrackEntity>?>(null)
 
         init {
             refresh()
@@ -127,63 +144,53 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
 
         private fun refresh() {
             scope.launch {
-                val list = queryAll()
-                _flow.value = list
-            }
-        }
-
-        private fun queryAll(): List<TrackEntity> {
-            val db = dbHelper.readableDatabase
-            val cursor = db.rawQuery(
-                "SELECT id, uri, title, artist, durationMs, dateAdded, source " +
-                    "FROM tracks ORDER BY dateAdded ASC",
-                null
-            )
-            val list = mutableListOf<TrackEntity>()
-            cursor.use {
-                while (it.moveToNext()) {
-                    list.add(
-                        TrackEntity(
-                            id = it.getLong(0),
-                            uri = it.getString(1),
-                            title = it.getString(2),
-                            artist = it.getString(3),
-                            durationMs = it.getLong(4),
-                            dateAdded = it.getLong(5),
-                            source = it.getString(6)
-                        )
-                    )
+                try {
+                    _flow.value = queryAll()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("SQLiteTrackDao", "Ошибка обновления списка треков: ${e.message}", e)
+                    if (_flow.value == null) _flow.value = emptyList()
                 }
             }
-            return list
         }
 
-        override fun getAllTracksFlow(): Flow<List<TrackEntity>> = _flow.asStateFlow()
+        private fun Cursor.readTrack() = TrackEntity(
+            id = getLong(0),
+            uri = getString(1),
+            title = getString(2),
+            artist = getString(3),
+            durationMs = getLong(4),
+            dateAdded = getLong(5),
+            source = getString(6)
+        )
+
+        private fun Cursor.readTracks(): List<TrackEntity> = buildList {
+            while (moveToNext()) add(readTrack())
+        }
+
+        private fun queryAll(): List<TrackEntity> =
+            dbHelper.readableDatabase.rawQuery("$SELECT_TRACKS ORDER BY dateAdded ASC", null)
+                .use { it.readTracks() }
+
+        override fun getAllTracksFlow(): Flow<List<TrackEntity>> = _flow.filterNotNull()
 
         override suspend fun getAllTracks(): List<TrackEntity> = withContext(Dispatchers.IO) {
             queryAll()
         }
 
+        override suspend fun getAllTrackUris(): List<String> = withContext(Dispatchers.IO) {
+            dbHelper.readableDatabase.rawQuery("SELECT uri FROM tracks", null).use { cursor ->
+                buildList { while (cursor.moveToNext()) add(cursor.getString(0)) }
+            }
+        }
+
         override suspend fun getTrackById(id: Long): TrackEntity? =
             withContext(Dispatchers.IO) {
-                val db = dbHelper.readableDatabase
-                val cursor = db.rawQuery(
-                    "SELECT id, uri, title, artist, durationMs, dateAdded, source " +
-                        "FROM tracks WHERE id = ? LIMIT 1",
+                dbHelper.readableDatabase.rawQuery(
+                    "$SELECT_TRACKS WHERE id = ? LIMIT 1",
                     arrayOf(id.toString())
-                )
-                cursor.use {
-                    if (!it.moveToFirst()) return@withContext null
-                    TrackEntity(
-                        id = it.getLong(0),
-                        uri = it.getString(1),
-                        title = it.getString(2),
-                        artist = it.getString(3),
-                        durationMs = it.getLong(4),
-                        dateAdded = it.getLong(5),
-                        source = it.getString(6)
-                    )
-                }
+                ).use { if (it.moveToFirst()) it.readTrack() else null }
             }
 
         /** URI треков указанного происхождения (Stage 2: защита скачанных по одному). */
@@ -211,30 +218,10 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
          */
         override suspend fun getTracksWithoutDuration(source: String): List<TrackEntity> =
             withContext(Dispatchers.IO) {
-                val db = dbHelper.readableDatabase
-                val cursor = db.rawQuery(
-                    "SELECT id, uri, title, artist, durationMs, dateAdded, source " +
-                        "FROM tracks WHERE durationMs <= 0 " +
-                        "AND (source = ? OR uri LIKE 'https://%')",
+                dbHelper.readableDatabase.rawQuery(
+                    "$SELECT_TRACKS WHERE durationMs <= 0 AND (source = ? OR uri LIKE 'https://%')",
                     arrayOf(source)
-                )
-                val list = mutableListOf<TrackEntity>()
-                cursor.use {
-                    while (it.moveToNext()) {
-                        list.add(
-                            TrackEntity(
-                                id = it.getLong(0),
-                                uri = it.getString(1),
-                                title = it.getString(2),
-                                artist = it.getString(3),
-                                durationMs = it.getLong(4),
-                                dateAdded = it.getLong(5),
-                                source = it.getString(6)
-                            )
-                        )
-                    }
-                }
-                list
+                ).use { it.readTracks() }
             }
 
         /**
@@ -260,8 +247,7 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
             withContext(Dispatchers.IO) {
                 val db = dbHelper.writableDatabase
                 val insertedIds = mutableListOf<Long>()
-                db.beginTransaction()
-                try {
+                db.transaction {
                     for (t in tracks) {
                         val values = ContentValues().apply {
                             if (t.id > 0) put("id", t.id)
@@ -281,58 +267,73 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
                             )
                         )
                     }
-                    db.setTransactionSuccessful()
-                } finally {
-                    db.endTransaction()
                 }
-                refresh()
+                if (insertedIds.any { it != -1L }) refresh()
                 insertedIds
             }
 
-        override suspend fun deleteTrack(track: TrackEntity) = withContext(Dispatchers.IO) {
-            deleteById(track.id)
+        override suspend fun updateGeneratedTrack(
+            id: Long,
+            oldUri: String,
+            newUri: String,
+            title: String,
+            durationMs: Long
+        ): Boolean = withContext(Dispatchers.IO) {
+            val normalizedOld = TrackUriNormalizer.normalize(oldUri)
+            val normalizedNew = TrackUriNormalizer.normalize(newUri)
+            val db = dbHelper.writableDatabase
+            var updated = 0
+            db.transaction {
+                updated = db.update(
+                    "tracks",
+                    ContentValues().apply {
+                        put("uri", normalizedNew)
+                        put("title", title)
+                        put("durationMs", durationMs)
+                    },
+                    "id = ? AND source = ?",
+                    arrayOf(id.toString(), TrackSource.GENERATED.value)
+                )
+                if (updated > 0) {
+                    db.update(
+                        "playlist_tracks",
+                        ContentValues().apply {
+                            put("trackUri", normalizedNew)
+                            put("title", title)
+                        },
+                        "trackUri = ?",
+                        arrayOf(normalizedOld)
+                    )
+                }
+            }
+            if (updated > 0) {
+                refresh()
+                onTrackReferencesCleared()
+            }
+            updated > 0
         }
 
-        override suspend fun deleteById(id: Long) = withContext(Dispatchers.IO) {
+        override suspend fun deleteTrack(track: TrackEntity) = withContext(Dispatchers.IO) {
+            val id = track.id
             val db = dbHelper.writableDatabase
-            db.beginTransaction()
-            try {
+            db.transaction {
                 // Сначала сбрасываем ссылки будильников (ON DELETE SET NULL не включён),
                 // затем удаляем связи плейлистов по тому же URI и сам трек: удаление
                 // трека из библиотеки каскадно убирает его из плейлистов.
                 db.execSQL(AlarmTrackReference.CLEAR_BY_TRACK_ID_SQL, arrayOf<Any>(id))
                 db.execSQL(DELETE_PLAYLIST_LINKS_OF_TRACK_SQL, arrayOf<Any>(id))
                 db.delete("tracks", "id = ?", arrayOf(id.toString()))
-                db.setTransactionSuccessful()
-            } finally {
-                db.endTransaction()
-            }
-            refresh()
-            onTrackReferencesCleared()
-        }
-
-        override suspend fun clearAll() = withContext(Dispatchers.IO) {
-            val db = dbHelper.writableDatabase
-            db.beginTransaction()
-            try {
-                db.execSQL(AlarmTrackReference.CLEAR_ALL_SQL)
-                // Только связи библиотечных треков: https-строки «От автора» в tracks не входят.
-                db.execSQL(DELETE_PLAYLIST_LINKS_OF_ALL_LIBRARY_TRACKS_SQL)
-                db.delete("tracks", null, null)
-                db.setTransactionSuccessful()
-            } finally {
-                db.endTransaction()
             }
             refresh()
             onTrackReferencesCleared()
         }
 
         private companion object {
+            // Порядок полей соответствует Cursor.readTrack().
+            const val SELECT_TRACKS = "SELECT id, uri, title, artist, durationMs, dateAdded, source FROM tracks"
+
             const val DELETE_PLAYLIST_LINKS_OF_TRACK_SQL =
                 "DELETE FROM playlist_tracks WHERE trackUri IN (SELECT uri FROM tracks WHERE id = ?)"
-
-            const val DELETE_PLAYLIST_LINKS_OF_ALL_LIBRARY_TRACKS_SQL =
-                "DELETE FROM playlist_tracks WHERE trackUri IN (SELECT uri FROM tracks)"
         }
     }
 
@@ -340,10 +341,10 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
         private val dbHelper: DatabaseHelper,
         private val scope: CoroutineScope
     ) : AlarmDao {
-        private val _flow = MutableStateFlow<List<AlarmEntity>>(emptyList())
+        private val _flow = MutableStateFlow<List<AlarmEntity>?>(null)
 
         /** Сколько будильников используют каждый плейлист (DELETE-предупреждение). */
-        private val _playlistUsage = MutableStateFlow<List<PlaylistAlarmUsage>>(emptyList())
+        private val _playlistUsage = MutableStateFlow<List<PlaylistAlarmUsage>?>(null)
 
         init {
             refresh()
@@ -352,9 +353,16 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
         /** Перечитывает будильники: вызывается и при удалении трека, сбрасывающем trackId. */
         fun refresh() {
             scope.launch {
-                val list = queryAll()
-                _flow.value = list
-                _playlistUsage.value = queryPlaylistUsage()
+                try {
+                    _flow.value = queryAll()
+                    _playlistUsage.value = queryPlaylistUsage()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("SQLiteAlarmDao", "Ошибка обновления списка будильников: ${e.message}", e)
+                    if (_flow.value == null) _flow.value = emptyList()
+                    if (_playlistUsage.value == null) _playlistUsage.value = emptyList()
+                }
             }
         }
 
@@ -416,10 +424,10 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
             catalogPlaylistId = if (cursor.isNull(12)) null else cursor.getString(12)
         )
 
-        override fun getAllAlarmsFlow(): Flow<List<AlarmEntity>> = _flow.asStateFlow()
+        override fun getAllAlarmsFlow(): Flow<List<AlarmEntity>> = _flow.filterNotNull()
 
         override fun getPlaylistAlarmUsageFlow(): Flow<List<PlaylistAlarmUsage>> =
-            _playlistUsage.asStateFlow()
+            _playlistUsage.filterNotNull()
 
         override suspend fun getEnabledAlarms(): List<AlarmEntity> = withContext(Dispatchers.IO) {
             val db = dbHelper.readableDatabase
@@ -489,7 +497,7 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
         private val dbHelper: DatabaseHelper,
         private val scope: CoroutineScope
     ) : MicrosoundDao {
-        private val _flow = MutableStateFlow<List<MicrosoundEntity>>(emptyList())
+        private val _flow = MutableStateFlow<List<MicrosoundEntity>?>(null)
 
         init {
             refresh()
@@ -497,8 +505,14 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
 
         private fun refresh() {
             scope.launch {
-                val list = queryAll()
-                _flow.value = list
+                try {
+                    _flow.value = queryAll()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("SQLiteMicrosoundDao", "Ошибка обновления списка микрозвуков: ${e.message}", e)
+                    if (_flow.value == null) _flow.value = emptyList()
+                }
             }
         }
 
@@ -534,7 +548,7 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
             windowEndMinutes = if (cursor.isNull(8)) null else cursor.getInt(8)
         )
 
-        override fun getAllMicrosoundsFlow(): Flow<List<MicrosoundEntity>> = _flow.asStateFlow()
+        override fun getAllMicrosoundsFlow(): Flow<List<MicrosoundEntity>> = _flow.filterNotNull()
 
         override suspend fun getMicrosoundById(id: Long): MicrosoundEntity? = withContext(Dispatchers.IO) {
             val db = dbHelper.readableDatabase
@@ -595,12 +609,8 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
         }
 
         override suspend fun deleteMicrosound(entity: MicrosoundEntity) = withContext(Dispatchers.IO) {
-            deleteMicrosoundById(entity.id)
-        }
-
-        override suspend fun deleteMicrosoundById(id: Long) = withContext(Dispatchers.IO) {
             val db = dbHelper.writableDatabase
-            db.delete("microsounds", "id = ?", arrayOf(id.toString()))
+            db.delete("microsounds", "id = ?", arrayOf(entity.id.toString()))
             refresh()
         }
 
@@ -623,22 +633,57 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
         private val scope: CoroutineScope
     ) : PlaylistDao {
 
+        private val snapshotLock = Any()
         private val revision = MutableStateFlow(0L)
+        private val _playlistsWithCounts = MutableStateFlow<List<PlaylistSummary>?>(null)
+        private val _favoriteUris = MutableStateFlow<Set<String>?>(null)
+        private val _allPlaylistTrackUris = MutableStateFlow<Set<String>?>(null)
+        private val _addedCatalogIds = MutableStateFlow<Set<String>?>(null)
+
+        @Volatile
+        private var favoritesEnsured = false
 
         init {
-            // «Избранное» существует сразу после запуска приложения, ещё до UI.
-            scope.launch { ensureSystemPlaylist() }
+            // «Избранное» и общие снимки создаются сразу после запуска, чтобы все экраны
+            // получали готовые данные без повторных SQL-запросов на каждого подписчика.
+            scope.launch {
+                try {
+                    refreshSnapshotsSync()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "Ошибка инициализации системного плейлиста: ${e.message}", e)
+                    if (_playlistsWithCounts.value == null) _playlistsWithCounts.value = emptyList()
+                    if (_favoriteUris.value == null) _favoriteUris.value = emptySet()
+                    if (_allPlaylistTrackUris.value == null) _allPlaylistTrackUris.value = emptySet()
+                    if (_addedCatalogIds.value == null) _addedCatalogIds.value = emptySet()
+                }
+            }
         }
 
-        private fun bumpRevision() {
-            revision.update { it + 1L }
+        private fun refreshSnapshotsSync() {
+            synchronized(snapshotLock) {
+                if (!favoritesEnsured) {
+                    ensureFavoritesRow()
+                }
+                _playlistsWithCounts.value = queryPlaylistsWithCounts()
+                _favoriteUris.value = queryFavoriteUris()
+                _allPlaylistTrackUris.value = queryAllPlaylistTrackUris()
+                _addedCatalogIds.value = queryAddedCatalogIds()
+                revision.update { it + 1L }
+            }
         }
 
         /** Перечитывает плейлисты после внешней мутации (удаление трека из библиотеки). */
         fun refresh() {
             scope.launch {
-                ensureFavorites()
-                bumpRevision()
+                try {
+                    refreshSnapshotsSync()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "Ошибка обновления плейлистов: ${e.message}", e)
+                }
             }
         }
 
@@ -656,41 +701,38 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
                 },
                 SQLiteDatabase.CONFLICT_IGNORE
             )
+            favoritesEnsured = true
             return inserted != -1L
         }
 
         private fun ensureFavorites() {
-            if (ensureFavoritesRow()) bumpRevision()
+            if (favoritesEnsured) return
+            if (ensureFavoritesRow()) refreshSnapshotsSync()
         }
 
-        override suspend fun ensureSystemPlaylist() = withContext(Dispatchers.IO) {
-            ensureFavorites()
+        override suspend fun ensureSystemPlaylist() {
+            if (favoritesEnsured) return
+            withContext(Dispatchers.IO) {
+                ensureFavorites()
+            }
         }
 
-        override fun playlistsWithCounts(): Flow<List<PlaylistSummary>> = flow {
-            ensureFavorites()
-            emitAll(revision.map { queryPlaylistsWithCounts() })
-        }.flowOn(Dispatchers.IO)
+        override fun playlistsWithCounts(): Flow<List<PlaylistSummary>> =
+            _playlistsWithCounts.filterNotNull()
 
         override fun tracksOf(playlistId: Long): Flow<List<PlaylistTrackEntity>> = flow {
             ensureFavorites()
             emitAll(revision.map { queryTracks(playlistId) })
-        }.flowOn(Dispatchers.IO)
+        }.distinctUntilChanged().flowOn(Dispatchers.IO)
 
-        override fun favoriteUris(): Flow<Set<String>> = flow {
-            ensureFavorites()
-            emitAll(revision.map { queryFavoriteUris() })
-        }.flowOn(Dispatchers.IO)
+        override fun favoriteUris(): Flow<Set<String>> =
+            _favoriteUris.filterNotNull()
 
-        override fun allPlaylistTrackUris(): Flow<Set<String>> = flow {
-            ensureFavorites()
-            emitAll(revision.map { queryAllPlaylistTrackUris() })
-        }.flowOn(Dispatchers.IO)
+        override fun allPlaylistTrackUris(): Flow<Set<String>> =
+            _allPlaylistTrackUris.filterNotNull()
 
-        override fun addedCatalogIds(): Flow<Set<String>> = flow {
-            ensureFavorites()
-            emitAll(revision.map { queryAddedCatalogIds() })
-        }.flowOn(Dispatchers.IO)
+        override fun addedCatalogIds(): Flow<Set<String>> =
+            _addedCatalogIds.filterNotNull()
 
         override suspend fun getCatalogCopyCandidates(): List<PlaylistCopyCandidate> =
             withContext(Dispatchers.IO) {
@@ -706,26 +748,25 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
                     """.trimIndent(),
                     null
                 )
-                val byId = LinkedHashMap<Long, PlaylistCopyCandidate>()
+                val namesById = LinkedHashMap<Long, String>()
+                val urisById = LinkedHashMap<Long, MutableList<String>>()
                 cursor.use { rows ->
                     while (rows.moveToNext()) {
                         val id = rows.getLong(0)
                         val name = rows.getString(1)
                         val uri = if (rows.isNull(2)) null else rows.getString(2)
-                        val existing = byId[id]
-                        byId[id] = when {
-                            existing == null -> PlaylistCopyCandidate(
-                                playlistId = id,
-                                name = name,
-                                trackUris = if (uri != null) listOf(uri) else emptyList()
-                            )
-
-                            uri != null -> existing.copy(trackUris = existing.trackUris + uri)
-                            else -> existing
-                        }
+                        namesById.putIfAbsent(id, name)
+                        val uris = urisById.getOrPut(id) { mutableListOf() }
+                        if (uri != null) uris.add(uri)
                     }
                 }
-                byId.values.toList()
+                namesById.map { (id, name) ->
+                    PlaylistCopyCandidate(
+                        playlistId = id,
+                        name = name,
+                        trackUris = urisById[id].orEmpty()
+                    )
+                }
             }
 
         override suspend fun assignCatalogId(playlistId: Long, catalogId: String): Boolean =
@@ -747,7 +788,7 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
                     )
                     0
                 }
-                if (updated > 0) bumpRevision()
+                if (updated > 0) refreshSnapshotsSync()
                 updated > 0
             }
 
@@ -785,7 +826,7 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
                     put("catalogId", catalogId)
                 }
             )
-            if (id != -1L) bumpRevision()
+            if (id != -1L) refreshSnapshotsSync()
             id
         }
 
@@ -800,7 +841,7 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
                     "id = ? AND isSystem = 0",
                     arrayOf(id.toString())
                 )
-                if (updated > 0) bumpRevision()
+                if (updated > 0) refreshSnapshotsSync()
                 updated > 0
             }
 
@@ -810,8 +851,7 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
             if (playlist == null || playlist.isSystem) return@withContext false
             val db = dbHelper.writableDatabase
             var deleted = 0
-            db.beginTransaction()
-            try {
+            db.transaction {
                 // Внешние ключи SQLite не включены: каскад выполняем вручную.
                 db.delete("playlist_tracks", "playlistId = ?", arrayOf(id.toString()))
                 deleted = db.delete(
@@ -819,11 +859,8 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
                     "id = ? AND isSystem = 0",
                     arrayOf(id.toString())
                 )
-                db.setTransactionSuccessful()
-            } finally {
-                db.endTransaction()
             }
-            if (deleted > 0) bumpRevision()
+            if (deleted > 0) refreshSnapshotsSync()
             deleted > 0
         }
 
@@ -833,31 +870,19 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
             addedAt: Long
         ): Long = withContext(Dispatchers.IO) {
             ensureFavorites()
-            val inserted = insertTrackInternal(playlistId, track, addedAt)
-            if (inserted != -1L) bumpRevision()
-            inserted
-        }
-
-        override suspend fun insertTracks(
-            playlistId: Long,
-            tracks: List<PlaylistTrackInput>,
-            addedAt: Long
-        ): Int = withContext(Dispatchers.IO) {
-            ensureFavorites()
-            if (tracks.isEmpty()) return@withContext 0
             val db = dbHelper.writableDatabase
-            var added = 0
-            db.beginTransaction()
-            try {
-                for (track in tracks) {
-                    if (insertTrackInternal(playlistId, track, addedAt) != -1L) added++
+            var inserted = -1L
+            if (playlistId == PlaylistEntity.FAVORITES_PLAYLIST_ID) {
+                inserted = insertTrackInternal(playlistId, track, addedAt)
+            } else {
+                db.transaction {
+                    if (queryPlaylist(playlistId) != null) {
+                        inserted = insertTrackInternal(playlistId, track, addedAt)
+                    }
                 }
-                db.setTransactionSuccessful()
-            } finally {
-                db.endTransaction()
             }
-            if (added > 0) bumpRevision()
-            added
+            if (inserted != -1L) refreshSnapshotsSync()
+            inserted
         }
 
         private fun insertTrackInternal(
@@ -889,7 +914,7 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
                     "playlistId = ? AND trackUri = ?",
                     arrayOf(playlistId.toString(), TrackUriNormalizer.normalize(trackUri))
                 )
-                if (deleted > 0) bumpRevision()
+                if (deleted > 0) refreshSnapshotsSync()
                 deleted
             }
 
@@ -904,8 +929,8 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
             val link = queryTrack(fromPlaylistId, normalized) ?: return@withContext false
             val db = dbHelper.writableDatabase
             var moved = false
-            db.beginTransaction()
-            try {
+            db.transaction {
+                if (queryPlaylist(toPlaylistId) == null) return@transaction
                 // Если трек уже есть в целевом плейлисте, удаляется только связь
                 // источника: дубликатов в целевом не появляется.
                 val removed = db.delete(
@@ -929,11 +954,8 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
                     )
                     moved = true
                 }
-                db.setTransactionSuccessful()
-            } finally {
-                db.endTransaction()
             }
-            if (moved) bumpRevision()
+            if (moved) refreshSnapshotsSync()
             moved
         }
 
@@ -945,8 +967,7 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
             ensureFavorites()
             val db = dbHelper.writableDatabase
             var playlistId = -1L
-            db.beginTransaction()
-            try {
+            db.transaction {
                 playlistId = db.insert(
                     "playlists",
                     null,
@@ -961,11 +982,8 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
                         insertTrackInternal(playlistId, track, createdAt)
                     }
                 }
-                db.setTransactionSuccessful()
-            } finally {
-                db.endTransaction()
             }
-            if (playlistId != -1L) bumpRevision()
+            if (playlistId != -1L) refreshSnapshotsSync()
             playlistId
         }
 
@@ -979,8 +997,7 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
             val db = dbHelper.writableDatabase
             var playlistId = -1L
             var created = false
-            db.beginTransaction()
-            try {
+            db.transaction {
                 // Идемпотентность: второй вызов того же каталога ничего не меняет.
                 playlistId = queryPlaylistByCatalogId(catalogId)?.id ?: -1L
                 if (playlistId == -1L) {
@@ -1001,11 +1018,8 @@ class SQLiteAppDatabase(context: Context) : AppDatabase() {
                     }
                     created = playlistId != -1L
                 }
-                db.setTransactionSuccessful()
-            } finally {
-                db.endTransaction()
             }
-            if (created) bumpRevision()
+            if (created) refreshSnapshotsSync()
             playlistId
         }
 

@@ -72,7 +72,7 @@ class DownloadedFilesCleaner(
             return DownloadedFilesDeletionReport(
                 attempted = targets.size,
                 deletedUrls = emptySet(),
-                remainingUrls = emptySet(),
+                remainingUrls = if (layers.isEmpty()) targets.toSet() else emptySet(),
                 retried = 0,
                 errors = 0
             )

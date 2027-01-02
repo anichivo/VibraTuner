@@ -12,7 +12,7 @@ import java.util.Locale
  * Причина дублей: один и тот же файл приходит разными URI —
  * - «Выбрать файлы» (`OpenMultipleDocuments`) даёт документ-URI
  *   `content://…externalstorage.documents/document/primary%3AMusic%2Fa.mp3`;
- * - «Выбрать папку целиком» (`OpenDocumentTree` + `DocumentFile`) даёт
+ * - «Выбрать папку целиком» (`OpenDocumentTree` + `DocumentsContract`) даёт
  *   tree-URI `content://…externalstorage.documents/tree/primary%3AMusic/document/primary%3AMusic%2Fa.mp3`.
  * Строки URI разные, уникальный индекс `tracks(uri)` их не ловит, поэтому
  * сравниваются не строки URI, а общий для обеих форм document id
@@ -126,10 +126,14 @@ object TrackIdentity {
             if (decoded != null) {
                 bytes.write(decoded.toInt())
                 index += 3
-            } else {
-                val chunk = segment[index].toString().toByteArray(Charsets.UTF_8)
-                bytes.write(chunk, 0, chunk.size)
+            } else if (segment[index].code < 128) {
+                bytes.write(segment[index].code)
                 index++
+            } else {
+                // Кодируем непрерывный фрагмент целиком, не разрезая пары UTF-16.
+                val end = segment.indexOf('%', index).let { if (it < 0) segment.length else it }
+                bytes.write(segment.substring(index, end).toByteArray(Charsets.UTF_8))
+                index = end
             }
         }
         return String(bytes.toByteArray(), Charsets.UTF_8)

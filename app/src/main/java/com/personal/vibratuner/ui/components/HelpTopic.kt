@@ -10,9 +10,13 @@ import com.personal.vibratuner.R
  * Новая тема = 2 строки в help_texts.xml + одна запись здесь + HelpIcon(...) на экране.
  */
 enum class HelpTopic(
-    @StringRes val titleRes: Int,
-    @StringRes val bodyRes: Int
+    @param:StringRes val titleRes: Int,
+    @param:StringRes val bodyRes: Int
 ) {
+    MICROSOUNDS(
+        titleRes = R.string.help_microsounds_title,
+        bodyRes = R.string.help_microsounds_body
+    ),
     SPEAKER_POWER(
         titleRes = R.string.help_speaker_power_title,
         bodyRes = R.string.help_speaker_power_body

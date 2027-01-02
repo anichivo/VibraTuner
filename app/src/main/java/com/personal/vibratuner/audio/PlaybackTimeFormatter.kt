@@ -8,6 +8,14 @@ import java.util.Locale
  */
 object PlaybackTimeFormatter {
 
+    /** Округляем остаток вверх, чтобы не показывать ноль до остановки музыки. */
+    fun formatCountdown(remainingMs: Long): String {
+        val seconds = (remainingMs.coerceAtLeast(0L) + 999L) / 1000L
+        val minutesAndSeconds = format(seconds % 3600L * 1000L)
+        val hours = seconds / 3600L
+        return if (hours > 0) "$hours:$minutesAndSeconds" else minutesAndSeconds
+    }
+
     fun format(positionMs: Long): String {
         val totalSeconds = positionMs.coerceAtLeast(0L) / 1000L
         val minutes = totalSeconds / 60L

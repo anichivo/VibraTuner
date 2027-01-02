@@ -292,4 +292,18 @@ class AuthorManifestParserTest {
 
         assertEquals("Утро \"кавычки\"", success.playlists[0].name)
     }
+
+    @Test
+    fun `non-ascii digits in json numbers or unicode escapes fail cleanly`() {
+        assertTrue(parse("""{ "version": \u0661, "playlists": [] }""") is AuthorManifestParseResult.Failure)
+        assertTrue(parse("{ \"version\": \u0661, \"playlists\": [] }") is AuthorManifestParseResult.Failure)
+        assertTrue(
+            parse("""{ "version": 1, "playlists": [{ "id": "p", "name": "\u0661\u0030\u0030\u0030", "tracks": [] }] }""")
+                is AuthorManifestParseResult.Success
+        )
+        assertTrue(
+            parse("{ \"version\": 1, \"playlists\": [{ \"id\": \"p\", \"name\": \"\\u\u0661000\", \"tracks\": [] }] }")
+                is AuthorManifestParseResult.Failure
+        )
+    }
 }

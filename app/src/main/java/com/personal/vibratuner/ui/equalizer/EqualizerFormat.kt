@@ -18,6 +18,8 @@ import kotlin.math.roundToInt
  */
 object EqualizerFormat {
 
+    fun echoDelay(delayMs: Int, unit: String): String = "$delayMs $unit"
+
     /**
      * «0 дБ», «+6 дБ», «-8 дБ» — уровень баса/ВЧ. Процент симметричен
      * (-100..100), а дБ считаются от РЕАЛЬНОГО диапазона полос устройства

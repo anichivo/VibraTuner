@@ -2,8 +2,9 @@ package com.personal.vibratuner.audio.microsound
 
 import android.content.Context
 import android.media.MediaMetadataRetriever
-import android.net.Uri
 import android.util.Log
+import androidx.core.net.toUri
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -17,11 +18,19 @@ import kotlinx.coroutines.withContext
 object SpeakerOnDurationReader {
     private const val TAG = "SpeakerOnDuration"
 
+    /** Встроенные звуки из res/raw неизменны: кешируем их длительность в памяти. */
+    private val builtinDurationCache = ConcurrentHashMap<String, Long>()
+
     suspend fun readDurationMs(context: Context, uri: String): Long {
         if (uri.isBlank()) return 0L
+        builtinDurationCache[uri]?.let { return it }
         return withContext(Dispatchers.IO) {
             try {
-                readDurationBlocking(context, uri)
+                readDurationBlocking(context, uri).also { durationMs ->
+                    if (durationMs > 0L && BuiltinMicrosoundCatalog.findByStored(uri) != null) {
+                        builtinDurationCache[uri] = durationMs
+                    }
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Не удалось прочитать длительность звука $uri: ${e.message}", e)
                 0L
@@ -44,8 +53,11 @@ object SpeakerOnDurationReader {
                 descriptor.use { afd ->
                     retriever.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
                 }
+            } else if (BuiltinMicrosoundCatalog.hasBuiltinPrefix(uri)) {
+                Log.w(TAG, "Неизвестный встроенный звук $uri — длительность неизвестна")
+                return 0L
             } else {
-                retriever.setDataSource(context, Uri.parse(uri))
+                retriever.setDataSource(context, uri.toUri())
             }
             val raw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
             val durationMs = raw?.toLongOrNull() ?: 0L

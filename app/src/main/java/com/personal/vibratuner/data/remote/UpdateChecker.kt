@@ -61,13 +61,17 @@ object UpdateVersion {
     fun segments(version: String?): List<Long>? {
         val trimmed = version?.trim().orEmpty()
         if (trimmed.isEmpty()) return null
-        val withoutPrefix = trimmed.removePrefix("v").removePrefix("V")
+        val withoutPrefix = if (trimmed.startsWith('v') || trimmed.startsWith('V')) {
+            trimmed.substring(1)
+        } else {
+            trimmed
+        }
         val core = withoutPrefix.substringBefore('-').substringBefore('+').trim()
         if (core.isEmpty()) return null
         val parts = core.split('.')
         val result = ArrayList<Long>(parts.size)
         for (part in parts) {
-            if (part.isEmpty() || !part.all { it.isDigit() }) return null
+            if (part.isEmpty() || !part.all { it in '0'..'9' }) return null
             result += part.toLongOrNull() ?: return null
         }
         return result
@@ -166,7 +170,12 @@ class UpdateChecker(
     }
 
     private fun requestBody(): String? {
-        val connection = URL(apiUrl).openConnection() as HttpURLConnection
+        val url = URL(apiUrl)
+        if (!url.protocol.equals("https", ignoreCase = true)) {
+            logger("Проверка обновлений: адрес должен использовать https ($apiUrl)", null)
+            return null
+        }
+        val connection = url.openConnection() as HttpURLConnection
         try {
             connection.requestMethod = "GET"
             connection.connectTimeout = TIMEOUT_MS
